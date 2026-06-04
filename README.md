@@ -2,9 +2,9 @@
 
 A tiny macOS audio recorder that captures your microphone **and** the system audio at the same time, cancels the speaker → mic echo with WebRTC AEC, and transcribes the result locally with [whisper.cpp](https://github.com/ggerganov/whisper.cpp). No cloud, no Python, no subscription.
 
-![Rekk](./design-reference/screenshots/rekk.png)
+![Rekk](./.github/assets/rekk.png)
 
-![Rekk · setup & diagnostics](./design-reference/screenshots/rekk-setup.png)
+![Rekk · setup & diagnostics](./.github/assets/rekk-setup.png)
 
 ## What it does
 
