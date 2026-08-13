@@ -882,6 +882,9 @@ fn tray_labels(state: TrayState) -> (&'static str, &'static str, &'static str, b
 /// (tooltip/menu text), so accepted rather than engineered away.
 pub(crate) fn update_tray_state(app: &AppHandle, state: TrayState) {
     let (tooltip, record_label, pause_label, pause_enabled, mark_enabled) = tray_labels(state);
+    // Invalidated *before* the static icon below is applied, so a frame already
+    // in flight cannot land on top of it (plan 14 §3.2).
+    let generation = TRAY_ANIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(tray) = TRAY.get() {
         let _ = tray.set_tooltip(Some(tooltip));
     }
@@ -910,6 +913,120 @@ pub(crate) fn update_tray_state(app: &AppHandle, state: TrayState) {
         TrayState::Transcribing => "transcribing",
     };
     let _ = app.emit("recording-state-changed", state_str);
+    start_tray_animation(app, state, generation);
+}
+
+// --- Tray waveform animation (plan 14 §3.2) ---------------------------------
+
+/// Slow on purpose. A menu-bar icon that flickers is an irritant; this one only
+/// has to be noticeable out of the corner of the eye.
+const TRAY_ANIM_INTERVAL: Duration = Duration::from_millis(400);
+const TRAY_ANIM_FRAMES: usize = 4;
+
+/// Bumped by every `update_tray_state`. Each animation loop carries the value it
+/// was started with and stops as soon as the two differ — which is what keeps
+/// `update_tray_state` the only owner of the icon: a loop belonging to a state
+/// that is over can never repaint over the icon the new state just set.
+static TRAY_ANIM_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Which animation frame `state` shows on `tick`, if any. This is the whole
+/// policy, kept pure: only a live recording animates, everything else is a
+/// still image.
+fn tray_anim_frame(state: TrayState, tick: u64) -> Option<usize> {
+    match state {
+        TrayState::Recording => Some((tick % TRAY_ANIM_FRAMES as u64) as usize),
+        TrayState::Idle | TrayState::Paused | TrayState::Transcribing => None,
+    }
+}
+
+// Frame 1 is byte-identical to `recording@2x.png` by construction, so the loop
+// starts from exactly the icon `update_tray_state` just applied.
+#[cfg(target_os = "macos")]
+const TRAY_ANIM_ICONS: [&[u8]; TRAY_ANIM_FRAMES] = [
+    include_bytes!("../icons/tray/recording-1@2x.png"),
+    include_bytes!("../icons/tray/recording-2@2x.png"),
+    include_bytes!("../icons/tray/recording-3@2x.png"),
+    include_bytes!("../icons/tray/recording-4@2x.png"),
+];
+
+#[cfg(target_os = "macos")]
+fn tray_anim_icon(frame: usize) -> Option<tauri::image::Image<'static>> {
+    let bytes = *TRAY_ANIM_ICONS.get(frame)?;
+    tauri::image::Image::from_bytes(bytes).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn tray_anim_icon(_frame: usize) -> Option<tauri::image::Image<'static>> {
+    None
+}
+
+/// Starts the waveform loop for `state`, if that state animates at all. The
+/// thread lives and dies with the state: nothing keeps ticking while idle.
+fn start_tray_animation(app: &AppHandle, state: TrayState, generation: u64) {
+    if tray_anim_frame(state, 0).is_none() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // Frame 0 is the still icon already on screen, so the loop starts on the
+        // next one.
+        let mut tick: u64 = 1;
+        while TRAY_ANIM_GENERATION.load(Ordering::SeqCst) == generation {
+            std::thread::sleep(TRAY_ANIM_INTERVAL);
+            let Some(frame) = tray_anim_frame(state, tick) else {
+                return;
+            };
+            tick = tick.wrapping_add(1);
+            // Touching AppKit from a worker thread is a source of crashes that
+            // never reproduce on demand.
+            let _ = app.run_on_main_thread(move || {
+                // Re-checked here because the state can change while this closure
+                // waits in the main-thread queue, and the icon that state set has
+                // to be the one that stays.
+                if TRAY_ANIM_GENERATION.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                if let (Some(tray), Some(icon)) = (TRAY.get(), tray_anim_icon(frame)) {
+                    let _ = tray.set_icon(Some(icon));
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tray_animation_tests {
+    use super::*;
+
+    /// Plan 14 §7.3. The animation is a layer on top of the tray state, so the
+    /// states that are supposed to sit still must produce no frame at all —
+    /// not "the same frame twice".
+    #[test]
+    fn only_a_live_recording_produces_frames() {
+        for tick in 0..8 {
+            assert!(tray_anim_frame(TrayState::Recording, tick).is_some());
+            assert_eq!(tray_anim_frame(TrayState::Paused, tick), None);
+            assert_eq!(tray_anim_frame(TrayState::Idle, tick), None);
+            assert_eq!(tray_anim_frame(TrayState::Transcribing, tick), None);
+        }
+    }
+
+    #[test]
+    fn recording_cycles_through_every_frame_in_order() {
+        let frames: Vec<usize> = (0..6)
+            .map(|tick| tray_anim_frame(TrayState::Recording, tick).unwrap())
+            .collect();
+        assert_eq!(frames, vec![0, 1, 2, 3, 0, 1]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_frame_has_an_icon_and_nothing_beyond_them_does() {
+        for frame in 0..TRAY_ANIM_FRAMES {
+            assert!(tray_anim_icon(frame).is_some(), "frame {frame} has no icon");
+        }
+        assert!(tray_anim_icon(TRAY_ANIM_FRAMES).is_none());
+    }
 }
 
 // Menu-bar icons, one silhouette per state. Generated by
