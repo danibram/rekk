@@ -943,6 +943,24 @@ fn audio_channels(path: &PathBuf) -> Result<u16, String> {
     crate::encode::channel_count(path)
 }
 
+/// Flips the tray to "transcribing" for the lifetime of this guard and back to
+/// "idle" on drop — including on an early `?` return — so a failed transcode
+/// can't leave the tray stuck showing "transcribing" forever (plan 07 §3.7).
+struct TrayTranscribingGuard<'a>(&'a AppHandle);
+
+impl<'a> TrayTranscribingGuard<'a> {
+    fn new(app: &'a AppHandle) -> Self {
+        crate::update_tray_state(app, crate::TrayState::Transcribing);
+        Self(app)
+    }
+}
+
+impl Drop for TrayTranscribingGuard<'_> {
+    fn drop(&mut self) {
+        crate::update_tray_state(self.0, crate::TrayState::Idle);
+    }
+}
+
 pub fn transcribe(
     app: &AppHandle,
     path: &PathBuf,
@@ -950,6 +968,7 @@ pub fn transcribe(
     language: &str,
     attribute_speakers: bool,
 ) -> Result<TranscriptResult, String> {
+    let _tray_guard = TrayTranscribingGuard::new(app);
 
     // A cancel arriving before this point belongs to a previous run.
     TRANSCRIBE_CANCEL.store(false, Ordering::Relaxed);

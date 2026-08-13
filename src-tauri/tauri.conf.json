@@ -24,7 +24,11 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$AUDIO/Rek/**", "$DOCUMENT/Rek/**"]
+      }
     }
   },
   "bundle": {

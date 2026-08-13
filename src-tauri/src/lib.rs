@@ -22,12 +22,18 @@ use objc2::runtime::Bool;
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use once_cell::sync::{Lazy, OnceCell};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIcon,
+    AppHandle, Emitter, Manager,
+};
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 mod config;
 mod dsp;
 mod encode;
 mod paths;
+mod screenshot;
 mod summarize;
 mod webhook;
 
@@ -402,6 +408,26 @@ mod idle_tests {
     }
 }
 
+// --- Tray (plan 07) ---------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayState {
+    Idle,
+    Recording,
+    Paused,
+    Transcribing,
+}
+
+/// Handles grabbed once tray + menu are built in `run()`. `OnceCell` (write-once)
+/// rather than `Lazy<Mutex<Option<_>>>` like `RECORDER`: nothing ever replaces
+/// the tray after setup, only mutates it through its own `set_*` methods.
+static TRAY: OnceCell<TrayIcon> = OnceCell::new();
+static TRAY_RECORD_ITEM: OnceCell<MenuItem<tauri::Wry>> = OnceCell::new();
+static TRAY_PAUSE_ITEM: OnceCell<MenuItem<tauri::Wry>> = OnceCell::new();
+static TRAY_MARK_ITEM: OnceCell<MenuItem<tauri::Wry>> = OnceCell::new();
+/// Both capture modes share the mark item's enablement rule: with no recording
+/// there is no timeline to pin an image to (plan 13 §3.6).
+static TRAY_SHOT_ITEMS: OnceCell<Vec<MenuItem<tauri::Wry>>> = OnceCell::new();
 
 #[cfg(target_os = "macos")]
 pub(crate) const AEC_FRAME_SIZE: usize = 480; // 10 ms @ 48 kHz
@@ -588,6 +614,57 @@ fn mark_moment(app: AppHandle) -> Result<Mark, String> {
         marks.push(mark.clone());
     }
     let _ = app.emit("mark-added", &mark);
+    Ok(mark)
+}
+
+/// Takes a screenshot and pins it to the recording's timeline as a mark.
+///
+/// `Ok(None)` means the user pressed Esc during an interactive selection: not an
+/// error, and nothing is written (plan 13 §3.3).
+///
+/// `async` + `spawn_blocking` because `screencapture -i` blocks until the user
+/// finishes dragging — on the main thread that is a frozen window for as long as
+/// they take.
+#[tauri::command]
+async fn capture_screenshot(
+    app: AppHandle,
+    mode: screenshot::CaptureMode,
+) -> Result<Option<Mark>, String> {
+    let (audio_path, started_at) = {
+        let recorder_guard = RECORDER
+            .lock()
+            .map_err(|_| "Recorder state is locked".to_string())?;
+        let recorder = recorder_guard
+            .as_ref()
+            .ok_or_else(|| "Not recording".to_string())?;
+        (recorder.path.clone(), recorder.started_at)
+    };
+    let paths = RecordingPaths::for_audio(&audio_path);
+
+    // The clock is read inside `capture`, before it launches anything, and it is
+    // the same one `mark_moment` uses — including the reaction-time pullback,
+    // for the same reason: people capture the slide a few seconds after the
+    // sentence that made them want it.
+    let mark = tauri::async_runtime::spawn_blocking(move || {
+        screenshot::capture(
+            &paths,
+            mode,
+            &|| retro_offset(effective_elapsed_ms(started_at) as u64),
+            &screenshot::ScreenCaptureCli,
+        )
+    })
+    .await
+    .map_err(|err| format!("Capture task panicked: {err}"))??;
+
+    // A recording stopped mid-capture has already drained `MARKS`; anything
+    // pushed afterwards is dropped by the next `start_recording`, so a late
+    // mark can never end up in an unrelated recording's sidecar.
+    if let Some(mark) = mark.as_ref() {
+        if let Ok(mut marks) = MARKS.lock() {
+            marks.push(mark.clone());
+        }
+        let _ = app.emit("mark-added", mark);
+    }
     Ok(mark)
 }
 
@@ -778,6 +855,100 @@ mod bookmark_tests {
         let mut doc = serde_json::json!({});
         assert!(apply_mark_label(&mut doc, 0, "x").is_err());
     }
+}
+
+/// Text shown on the tray tooltip / menu items per state. Centralized so
+/// `update_tray_state` and its tests describe the same table.
+fn tray_labels(state: TrayState) -> (&'static str, &'static str, &'static str, bool, bool) {
+    // (tooltip, record item text, pause item text, pause enabled, mark enabled)
+    match state {
+        TrayState::Idle => ("Rekk — idle", "● Start Recording", "Pause", false, false),
+        TrayState::Recording => ("Rekk — recording", "■ Stop Recording", "Pause", true, true),
+        TrayState::Paused => ("Rekk — paused", "■ Stop Recording", "Resume", true, true),
+        TrayState::Transcribing => ("Rekk — transcribing…", "● Start Recording", "Pause", false, false),
+    }
+}
+
+/// Reflects a recording-state transition onto the tray (§3.7) and lets any
+/// listening window resync without having invoked the command itself — needed
+/// because the tray menu and the global shortcuts call the same Rust functions
+/// the UI does, bypassing IPC entirely, so the frontend cannot infer a state
+/// change just from its own `invoke()` call resolving.
+///
+/// Known limitation (documented, not fixed): if a transcription finishes
+/// *after* a new recording has already started, this can flip the tray back to
+/// `Idle` while a recording is actually in progress — the two transitions are
+/// tracked independently, not merged into one state machine. Cosmetic only
+/// (tooltip/menu text), so accepted rather than engineered away.
+pub(crate) fn update_tray_state(app: &AppHandle, state: TrayState) {
+    let (tooltip, record_label, pause_label, pause_enabled, mark_enabled) = tray_labels(state);
+    if let Some(tray) = TRAY.get() {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+    if let Some(item) = TRAY_RECORD_ITEM.get() {
+        let _ = item.set_text(record_label);
+    }
+    if let Some(item) = TRAY_PAUSE_ITEM.get() {
+        let _ = item.set_text(pause_label);
+        let _ = item.set_enabled(pause_enabled);
+    }
+    if let Some(item) = TRAY_MARK_ITEM.get() {
+        let _ = item.set_enabled(mark_enabled);
+    }
+    if let Some(items) = TRAY_SHOT_ITEMS.get() {
+        for item in items {
+            let _ = item.set_enabled(mark_enabled);
+        }
+    }
+    if let (Some(tray), Some(icon)) = (TRAY.get(), tray_icon(state)) {
+        let _ = tray.set_icon(Some(icon));
+    }
+    let state_str = match state {
+        TrayState::Idle => "idle",
+        TrayState::Recording => "recording",
+        TrayState::Paused => "paused",
+        TrayState::Transcribing => "transcribing",
+    };
+    let _ = app.emit("recording-state-changed", state_str);
+}
+
+// Menu-bar icons, one silhouette per state. Generated by
+// `scripts/gen-tray-icons.mjs`; edit the spec there, not the PNGs.
+//
+// The @2x asset is used at every display scale: macOS renders the tray at 22pt
+// and downsamples 44px cleanly, whereas the 22px asset would look soft on a
+// Retina display.
+#[cfg(target_os = "macos")]
+const TRAY_ICON_IDLE: &[u8] = include_bytes!("../icons/tray/idle@2x.png");
+#[cfg(target_os = "macos")]
+const TRAY_ICON_RECORDING: &[u8] = include_bytes!("../icons/tray/recording@2x.png");
+#[cfg(target_os = "macos")]
+const TRAY_ICON_PAUSED: &[u8] = include_bytes!("../icons/tray/paused@2x.png");
+#[cfg(target_os = "macos")]
+const TRAY_ICON_TRANSCRIBING: &[u8] = include_bytes!("../icons/tray/transcribing@2x.png");
+
+#[cfg(target_os = "macos")]
+fn tray_icon(state: TrayState) -> Option<tauri::image::Image<'static>> {
+    let bytes = match state {
+        TrayState::Idle => TRAY_ICON_IDLE,
+        TrayState::Recording => TRAY_ICON_RECORDING,
+        TrayState::Paused => TRAY_ICON_PAUSED,
+        TrayState::Transcribing => TRAY_ICON_TRANSCRIBING,
+    };
+    match tauri::image::Image::from_bytes(bytes) {
+        Ok(image) => Some(image),
+        Err(err) => {
+            // Baked into the binary, so this only fires if a regenerated asset is
+            // malformed. Keep the previous icon rather than blanking the tray.
+            eprintln!("rekk: could not decode tray icon: {err}");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn tray_icon(_state: TrayState) -> Option<tauri::image::Image<'static>> {
+    None
 }
 
 #[derive(Default)]
@@ -1130,6 +1301,7 @@ fn start_recording(app: AppHandle) -> Result<RecordingStarted, String> {
         _aec: aec_processor,
     });
     drop(recorder);
+    update_tray_state(&app, TrayState::Recording);
 
     Ok(RecordingStarted {
         path: path.to_string_lossy().to_string(),
@@ -1186,6 +1358,7 @@ fn stop_recording(app: AppHandle) -> Result<RecordingStopped, String> {
         // write failure must not fail the whole stop.
         eprintln!("rekk: {err}");
     }
+    update_tray_state(&app, TrayState::Idle);
 
     // No transcript exists at this point (that only happens on-demand via
     // `transcribe_recording`), so this job only ever carries raw metadata —
@@ -1241,6 +1414,7 @@ fn pause_recording(app: AppHandle) -> Result<(), String> {
     PAUSED_BEGAN_AT_MS.store(now_ms, Ordering::Relaxed);
     PAUSED.store(true, Ordering::Relaxed);
     drop(recorder_guard);
+    update_tray_state(&app, TrayState::Paused);
     Ok(())
 }
 
@@ -1261,6 +1435,7 @@ fn resume_recording(app: AppHandle) -> Result<(), String> {
     PAUSED_OFFSET_MS.fetch_add(delta, Ordering::Relaxed);
     PAUSED.store(false, Ordering::Relaxed);
     drop(recorder_guard);
+    update_tray_state(&app, TrayState::Recording);
     Ok(())
 }
 
@@ -2892,6 +3067,146 @@ mod folder_layout_tests {
     }
 }
 
+/// Plan 13 §7.5–§7.6: screenshots seen from the two deletions that have to treat
+/// them differently, and from the read path that must survive their absence.
+#[cfg(test)]
+mod screenshot_mark_tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rekk-shot-mark-test-{name}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn seed(paths: &RecordingPaths, marks: serde_json::Value) {
+        fs::write(paths.audio_wav(), b"audio").expect("audio");
+        fs::write(paths.sidecar("txt"), "hola").expect("txt");
+        fs::write(paths.sidecar("md"), "# export").expect("md");
+        let doc = serde_json::json!({
+            "version": 1,
+            "audio": paths.audio_wav().file_name().unwrap().to_string_lossy(),
+            "created_at": "2026-08-13T09:45:12+02:00",
+            "duration_ms": 60_000,
+            "model": "small",
+            "language": "es",
+            "channels": { "mic": true, "system": true },
+            "segments": [{
+                "path": "", "index": 0, "start": 0.0, "end": 30.0,
+                "text": "hola", "speaker": "me"
+            }],
+            "marks": marks,
+            "summary": null,
+        });
+        fs::write(
+            paths.sidecar("json"),
+            serde_json::to_string_pretty(&doc).expect("json"),
+        )
+        .expect("write sidecar");
+    }
+
+    /// §7.5 — the screenshots are the user's, like the marks that point at them:
+    /// dropping the transcription keeps them, dropping the recording does not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn delete_transcript_keeps_the_screenshots_and_delete_recording_takes_them() {
+        let root = temp_dir("deletes");
+        let paths =
+            RecordingPaths::create_new(&root, "2026-08-13_09-45-12", Layout::Folder).expect("paths");
+        seed(
+            &paths,
+            serde_json::json!([{
+                "at_ms": 20_000, "label": null,
+                "image": "2026-08-13_09-45-12.shot-01.png"
+            }]),
+        );
+        fs::write(paths.shot(1), b"png").expect("shot");
+
+        whisper::delete_transcript(&paths.audio_wav()).expect("delete transcript");
+        assert!(paths.shot(1).is_file(), "the screenshot was not derived from the transcript");
+        assert!(!paths.sidecar("txt").exists());
+        assert!(!paths.sidecar("md").exists());
+        let left: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(paths.sidecar("json")).expect("read"))
+                .expect("json");
+        assert_eq!(
+            left["marks"][0]["image"], "2026-08-13_09-45-12.shot-01.png",
+            "the mark lost its image"
+        );
+
+        delete_recording_in(&root, &paths.audio_wav()).expect("delete recording");
+        assert!(!paths.shot(1).exists(), "the screenshot outlived its recording");
+        assert!(!paths.container().exists(), "the folder was left behind");
+    }
+
+    /// The same, flat: the shot must not survive in the shared root.
+    #[test]
+    fn delete_recording_takes_the_screenshots_in_the_flat_layout_too() {
+        let root = temp_dir("deletes-flat");
+        let paths = RecordingPaths::create_new(&root, "rek-20260813-094512", Layout::Flat)
+            .expect("paths");
+        seed(&paths, serde_json::json!([]));
+        fs::write(paths.shot(1), b"png").expect("shot");
+        fs::write(paths.shot(2), b"png").expect("shot");
+        // A neighbour recording's capture, which must be left strictly alone.
+        let other = RecordingPaths::for_audio(&root.join("rek-20260813-101500.wav"));
+        fs::write(other.shot(1), b"png").expect("other shot");
+
+        delete_recording_in(&root, &paths.audio_wav()).expect("delete");
+
+        assert!(paths.shots().is_empty());
+        assert_eq!(other.shots(), vec![other.shot(1)]);
+    }
+
+    /// §7.6 — the field is additive: every sidecar written before plan 13 still
+    /// reads, and its marks simply have no image.
+    #[test]
+    fn a_mark_without_an_image_field_still_reads() {
+        let mark: Mark =
+            serde_json::from_str(r#"{"at_ms":4200,"label":"decisión"}"#).expect("legacy mark");
+        assert_eq!(mark.at_ms, 4_200);
+        assert_eq!(mark.image, None);
+        // And it serializes back exactly as it did before the field existed, so
+        // an old build reading a sidecar this one wrote sees nothing new.
+        assert_eq!(
+            serde_json::to_string(&mark).expect("serialize"),
+            r#"{"at_ms":4200,"label":"decisión"}"#
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_transcript_doc_resolves_images_and_tolerates_marks_without_one() {
+        let root = temp_dir("read-doc");
+        let paths =
+            RecordingPaths::create_new(&root, "2026-08-13_09-45-12", Layout::Folder).expect("paths");
+        seed(
+            &paths,
+            serde_json::json!([
+                { "at_ms": 10_000, "label": "sin imagen" },
+                { "at_ms": 20_000, "label": null, "image": "2026-08-13_09-45-12.shot-01.png" },
+                // Hand-edited sidecar trying to walk out of the folder.
+                { "at_ms": 30_000, "label": null, "image": "../../../etc/passwd" },
+            ]),
+        );
+
+        let view = read_transcript_doc(paths.audio_wav().to_string_lossy().to_string())
+            .expect("read")
+            .expect("sidecar exists");
+        let marks = view.anchored_marks;
+
+        assert_eq!(marks[0].image, None);
+        assert_eq!(marks[0].image_path, None);
+        assert_eq!(marks[0].segment_index, Some(0), "anchoring still works");
+        assert_eq!(
+            marks[1].image_path.as_deref(),
+            Some(paths.shot(1).to_string_lossy().to_string().as_str())
+        );
+        assert_eq!(marks[2].image, None, "a path traversal must not be resolved");
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn ensure_microphone_permission() -> Result<(), String> {
     use std::sync::mpsc;
@@ -2960,6 +3275,118 @@ fn prompt_screen_capture_permission() {
     let _ = unsafe { CGRequestScreenCaptureAccess() };
 }
 
+// --- Tray / hotkey action dispatch ------------------------------------------
+//
+// One function per action, called from both the tray menu handler and the
+// global-shortcut handler (`register_hotkeys` below) — the whole point of
+// reusing `start_recording`/`stop_recording`/etc. directly (plan 07 §4) is
+// that neither of these two entry points re-implements recording logic.
+
+fn action_toggle_record(app: &AppHandle) {
+    let is_recording = RECORDER.lock().map(|r| r.is_some()).unwrap_or(false);
+    if is_recording {
+        let _ = stop_recording(app.clone());
+    } else {
+        let _ = start_recording(app.clone());
+    }
+}
+
+fn action_toggle_pause(app: &AppHandle) {
+    let (is_recording, is_paused) = RECORDER
+        .lock()
+        .map(|r| (r.is_some(), PAUSED.load(Ordering::Relaxed)))
+        .unwrap_or((false, false));
+    if !is_recording {
+        return;
+    }
+    if is_paused {
+        let _ = resume_recording(app.clone());
+    } else {
+        let _ = pause_recording(app.clone());
+    }
+}
+
+fn action_mark(app: &AppHandle) {
+    let _ = mark_moment(app.clone());
+}
+
+/// Unlike the other three actions the command behind this one is `async` (the
+/// capture blocks until the user finishes selecting), so it is spawned instead
+/// of called: a tray menu handler that waits for it would keep the menu itself
+/// on screen over the very screen being captured.
+fn action_capture(app: &AppHandle, mode: screenshot::CaptureMode) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = capture_screenshot(app, mode).await;
+    });
+}
+
+fn action_capture_selection(app: &AppHandle) {
+    action_capture(app, screenshot::CaptureMode::Selection);
+}
+
+#[derive(Serialize, Clone)]
+struct ShortcutRegisterFailed {
+    action: String,
+    shortcut: String,
+}
+
+#[tauri::command]
+fn get_hotkeys_config() -> config::HotkeysConfig {
+    config::get().hotkeys
+}
+
+#[tauri::command]
+fn save_hotkeys_config(app: AppHandle, hotkeys: config::HotkeysConfig) -> Result<Vec<String>, String> {
+    // Persist first: even a combination that fails to register (already taken
+    // by another app) should stick in the UI so the user can see what they
+    // asked for and hit "rebind" again, rather than silently reverting.
+    config::update_hotkeys(hotkeys.clone())?;
+    Ok(register_hotkeys(&app, &hotkeys))
+}
+
+/// (Re)registers every action shortcut, replacing whatever was registered
+/// before. Returns the action names that failed to register — most likely
+/// because another app already holds that combination — so the caller (either
+/// `save_hotkeys_config` or startup in `run()`) can surface it instead of the
+/// failure disappearing silently (00-CONTEXT.md's explicit requirement).
+fn register_hotkeys(app: &AppHandle, hotkeys: &config::HotkeysConfig) -> Vec<String> {
+    let _ = app.global_shortcut().unregister_all();
+
+    let bindings: [(&str, &str, fn(&AppHandle)); 4] = [
+        ("start_stop", hotkeys.start_stop.as_str(), action_toggle_record),
+        ("pause_resume", hotkeys.pause_resume.as_str(), action_toggle_pause),
+        ("mark", hotkeys.mark.as_str(), action_mark),
+        // Interactive selection, the default mode. Full screen has no shortcut
+        // of its own: it exists for when the crosshair would be visible to
+        // everyone in the call, and that is exactly when the tray is at hand.
+        ("screenshot", hotkeys.screenshot.as_str(), action_capture_selection),
+    ];
+
+    let mut failed = Vec::new();
+    for (action, shortcut, handler) in bindings {
+        let result = app
+            .global_shortcut()
+            .on_shortcut(shortcut, move |app, _shortcut, event| {
+                if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                    handler(app);
+                }
+            });
+        if let Err(err) = result {
+            eprintln!("rekk: could not register hotkey \"{action}\" ({shortcut}): {err}");
+            failed.push(action.to_string());
+            let _ = app.emit(
+                "shortcut-register-failed",
+                ShortcutRegisterFailed {
+                    action: action.to_string(),
+                    shortcut: shortcut.to_string(),
+                },
+            );
+        }
+    }
+    failed
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Surfaces a corrupt config at startup rather than on the first save.
@@ -2972,6 +3399,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             start_recording,
@@ -2982,6 +3410,9 @@ pub fn run() {
             set_aec_enabled,
             mark_moment,
             set_mark_label,
+            capture_screenshot,
+            get_hotkeys_config,
+            save_hotkeys_config,
             get_idle_reminder_config,
             save_idle_reminder_config,
             dismiss_idle_warning,
@@ -3024,10 +3455,97 @@ pub fn run() {
             summarize::generate_summary,
             summarize::cancel_summary
         ])
+        // The aspa hides rather than kills the process (plan 07 §3.6): a tray
+        // with no way back from a closed window would defeat its own purpose
+        // ("control the app without touching the window"). Real exit is only
+        // the tray's "Quit Rekk" item, which calls `app.exit(0)` directly —
+        // see that handler for why it does not rely on a predefined Quit item.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
 
+            let record_item =
+                MenuItem::with_id(app, "record_toggle", "● Start Recording", true, None::<&str>)?;
+            let pause_item = MenuItem::with_id(app, "pause_toggle", "Pause", false, None::<&str>)?;
+            let mark_item = MenuItem::with_id(app, "mark", "Mark Moment", false, None::<&str>)?;
+            let shot_item =
+                MenuItem::with_id(app, "capture_selection", "Capture Screen…", false, None::<&str>)?;
+            let shot_full_item = MenuItem::with_id(
+                app,
+                "capture_full",
+                "Capture Full Screen",
+                false,
+                None::<&str>,
+            )?;
+            let show_item = MenuItem::with_id(app, "show", "Show Rekk", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Rekk", true, None::<&str>)?;
+            let separator = tauri::menu::PredefinedMenuItem::separator(app)?;
 
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &record_item,
+                    &pause_item,
+                    &mark_item,
+                    &shot_item,
+                    &shot_full_item,
+                    &separator,
+                    &show_item,
+                    &quit_item,
+                ],
+            )?;
+
+            // One waveform silhouette per state, swapped by `update_tray_state`.
+            // Falls back to the app icon only if an asset fails to decode.
+            let icon = tray_icon(TrayState::Idle).or_else(|| app.default_window_icon().cloned());
+            let mut tray_builder = tauri::tray::TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("Rekk — idle")
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "record_toggle" => action_toggle_record(app),
+                    "pause_toggle" => action_toggle_pause(app),
+                    "mark" => action_mark(app),
+                    "capture_selection" => action_capture(app, screenshot::CaptureMode::Selection),
+                    "capture_full" => action_capture(app, screenshot::CaptureMode::FullScreen),
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    // Explicit `app.exit(0)` rather than a `PredefinedMenuItem::quit`
+                    // (plan 07 §3.6 mitigation): this is the one path guaranteed to
+                    // actually terminate the process regardless of how `Cmd+Q` and
+                    // the on_window_event hide-not-close interact on this Tauri
+                    // version — unverified without running the real binary (§8 risk).
+                    "quit" => app.exit(0),
+                    _ => {}
+                });
+            if let Some(icon) = icon {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let tray = tray_builder.build(app)?;
+            // Template mode: macOS ignores the icon's colors and recolors the alpha
+            // mask for the current menu bar (light/dark, and inverted while the menu
+            // is open). Without this the icons render as flat black on a dark bar.
+            #[cfg(target_os = "macos")]
+            let _ = tray.set_icon_as_template(true);
+
+            let _ = TRAY.set(tray);
+            let _ = TRAY_RECORD_ITEM.set(record_item);
+            let _ = TRAY_PAUSE_ITEM.set(pause_item);
+            let _ = TRAY_MARK_ITEM.set(mark_item);
+            let _ = TRAY_SHOT_ITEMS.set(vec![shot_item, shot_full_item]);
+
+            let failed = register_hotkeys(&handle, &config::get().hotkeys);
+            if !failed.is_empty() {
+                eprintln!("rekk: hotkeys failed to register at startup: {failed:?}");
+            }
 
             // Started unconditionally, same as the hotkey registration above:
             // `enqueue_if_enabled` is the actual on/off switch, checked per job
