@@ -331,6 +331,10 @@ const WAVE_ROWS = 3;
 /** The pinned strip is one row tall, so its wave is a single line of ramp. */
 const MINI_WAVE_ROWS = 1;
 const RAMP = ["·", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+/** Matches the backend's meter cadence (lib.rs emits every 33 ms). */
+const WAVE_TICK_MS = 33;
+/** Columns of level history kept; comfortably more than either wave shows. */
+const WAVE_HISTORY = 256;
 
 /**
  * Moves the window to `target`, one call at a time and in the order
@@ -456,14 +460,22 @@ function App() {
     elapsed_ms: 0,
   });
 
-  const [waveT, setWaveT] = useState(0);
+  // The waveform is the real signal: one column per meter tick (~30 Hz),
+  // scrolling left. `waveGen` bumps whenever a column lands so the render
+  // memos below re-run exactly when there is something new to draw.
+  const waveHistRef = useRef<number[]>([]);
+  const lastMeterAtRef = useRef(0);
+  const [waveGen, setWaveGen] = useState(0);
   const waveRef = useRef<HTMLPreElement | null>(null);
   const miniWaveRef = useRef<HTMLPreElement | null>(null);
   // Only one of the two waves is mounted at a time — the LCD's, or the pinned
   // strip's (plan 14 §3.1).
   const waveCols = useWaveCols(waveRef, 48, 20, !isPinned);
   const miniWaveCols = useWaveCols(miniWaveRef, 14, 8, isPinned);
-  const ampRef = useRef(0.06);
+  // The meter listener below lives in a mount-once effect, so it reads the
+  // mute toggles through refs rather than through its (stale) closure.
+  const micOnRef = useRef(true);
+  const sysOnRef = useRef(true);
   const transcriptBodyRef = useRef<HTMLDivElement | null>(null);
 
   // Bookmarks / hotkeys / tray (plan 07)
@@ -656,6 +668,15 @@ function App() {
         elapsed_ms: payload.elapsed_ms,
       }));
       setElapsedMs(payload.elapsed_ms);
+      // One waveform column per tick, straight off this block's peaks — no
+      // decay, no synthesis. A muted source contributes nothing, same as the
+      // meters. The 0.7 exponent lifts quiet speech into the visible range.
+      const peak = Math.max(
+        micOnRef.current ? payload.mic_peak : 0,
+        sysOnRef.current ? payload.system_peak : 0,
+      );
+      lastMeterAtRef.current = performance.now();
+      pushWaveSample(Math.min(1, Math.pow(peak, 0.7) * 1.4));
     });
     return () => {
       unlisten.then((dispose) => dispose());
@@ -911,38 +932,39 @@ function App() {
     void applyWindowSize(target);
   }, [drawer, isPinned]);
 
-  // waveform amplitude drives off mic+sys meters
-  useEffect(() => {
-    const target = Math.max(
-      micOn ? meter.mic_rms : 0,
-      sysOn ? meter.system_rms : 0,
-    );
-    ampRef.current += (Math.min(1, target * 1.8) - ampRef.current) * 0.35;
-  }, [meter, micOn, sysOn]);
+  const pushWaveSample = (value: number) => {
+    const hist = waveHistRef.current;
+    hist.push(value);
+    if (hist.length > WAVE_HISTORY) hist.splice(0, hist.length - WAVE_HISTORY);
+    setWaveGen((g) => g + 1);
+  };
 
-  // waveform animation clock
   useEffect(() => {
-    let raf = 0;
-    let last = performance.now();
-    const tick = (now: number) => {
-      const dt = Math.min(100, now - last) / 1000;
-      last = now;
-      setWaveT((t) => t + dt * (recState === "rec" ? 1 : 0.15));
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [recState]);
+    micOnRef.current = micOn;
+    sysOnRef.current = sysOn;
+  }, [micOn, sysOn]);
+
+  // When the stream stops the meter events stop with it, so nothing would move
+  // the history along — this keeps it scrolling until the last real column has
+  // drifted off the display, then goes quiet (no re-renders while idle).
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (performance.now() - lastMeterAtRef.current < 150) return;
+      if (!waveHistRef.current.some((v) => v > 0)) return;
+      pushWaveSample(0);
+    }, WAVE_TICK_MS);
+    return () => window.clearInterval(id);
+  }, []);
 
   const waveStr = useMemo(() => {
-    return renderWave(genCols(waveT, waveCols, ampRef.current), WAVE_ROWS);
-  }, [waveT, waveCols]);
+    return renderWave(latestCols(waveHistRef.current, waveCols), WAVE_ROWS);
+  }, [waveGen, waveCols]);
 
-  // Same generator, same live levels, fewer columns and one row: the strip's
+  // Same history, same live levels, fewer columns and one row: the strip's
   // wave is the real signal, not decoration (plan 14 §3.1).
   const miniWaveStr = useMemo(() => {
-    return renderWave(genCols(waveT, miniWaveCols, ampRef.current), MINI_WAVE_ROWS);
-  }, [waveT, miniWaveCols]);
+    return renderWave(latestCols(waveHistRef.current, miniWaveCols), MINI_WAVE_ROWS);
+  }, [waveGen, miniWaveCols]);
 
   // auto-scroll transcript when new segments arrive
   useEffect(() => {
@@ -3506,37 +3528,40 @@ function lastBaseName(path: string): string | null {
   return path.split("/").pop() ?? null;
 }
 
-const SIN = Math.sin;
-
-function genCols(t: number, n: number, amp: number) {
-  const cols: number[] = new Array(n);
-  for (let i = 0; i < n; i += 1) {
-    const x = i + t * 60;
-    const a =
-      SIN(x * 0.21) * 0.55 + SIN(x * 0.07 + t * 1.3) * 0.35 + SIN(x * 0.43 + t * 2.1) * 0.2;
-    const noise = (SIN(x * 3.1 + t * 7) + SIN(x * 5.9 + t * 11)) * 0.08;
-    let v = Math.abs(a + noise) * amp;
-    if (v > 1) v = 1;
-    cols[i] = Math.round(v * (RAMP.length - 1));
+/** The newest `n` history values, right-aligned and zero-padded on the left. */
+function latestCols(hist: number[], n: number): number[] {
+  const cols = new Array<number>(n).fill(0);
+  const take = Math.min(n, hist.length);
+  for (let i = 0; i < take; i += 1) {
+    cols[n - 1 - i] = hist[hist.length - 1 - i];
   }
   return cols;
 }
 
+/**
+ * Draws each column as a vertical bar of `v * rows` cells centred on the
+ * middle row: the centre cell fills first, then the bar grows outward one
+ * cell up and one down, with RAMP glyphs covering the fractional remainder.
+ */
 function renderWave(cols: number[], rows: number) {
-  const max = RAMP.length - 1;
+  const top = RAMP.length - 1;
   const half = Math.floor(rows / 2);
   const out: string[] = [];
   for (let r = 0; r < rows; r += 1) {
     let line = "";
-    const dist = Math.abs(r - half) / Math.max(1, half);
+    const dist = Math.abs(r - half);
     for (let c = 0; c < cols.length; c += 1) {
-      const norm = cols[c] / max;
-      if (norm >= dist - 0.02) {
-        const span = norm - dist;
-        line += RAMP[Math.max(0, Math.min(max, Math.round(span * max * 1.4)))];
-      } else {
-        line += " ";
+      const v = cols[c];
+      if (v < 0.02) {
+        line += dist === 0 ? RAMP[0] : " ";
+        continue;
       }
+      const totalCells = v * rows;
+      const cover =
+        dist === 0
+          ? Math.min(1, totalCells)
+          : Math.min(1, Math.max(0, (totalCells - 1) / 2 - (dist - 1)));
+      line += cover <= 0 ? " " : RAMP[Math.max(1, Math.min(top, Math.ceil(cover * top)))];
     }
     out.push(line);
   }
