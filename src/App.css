@@ -79,6 +79,7 @@ button {
 
 /* topbar */
 .topbar {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -95,23 +96,37 @@ button {
   min-width: 0;
 }
 
+/* Centered rather than baseline-aligned: the baseline was there to hang a
+   model-number subtitle off the wordmark, and with that gone it left the name
+   sitting low against the rest of the topbar. */
+/* Both this and the state pill next to it are box-centered, but Press Start 2P
+   carries a tall ascent and almost no descender, so its glyphs sit high inside
+   that box and the wordmark reads as misaligned against the pill's IBM Plex
+   Mono. Trimming the leading puts the two on the same optical line. */
 .brand {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
   color: var(--ink);
   font-family: "Press Start 2P", monospace;
   font-size: 11px;
+  line-height: 1;
   letter-spacing: 0.04em;
 }
 
+/* Printed spec label, the way a cassette deck wore its features on the case.
+   Styled to read as silkscreen on the shell — dim, wide-tracked, not
+   interactive — so it is never mistaken for a control. */
 .brand small {
   color: var(--ink-dim);
   font-family: "IBM Plex Mono", monospace;
-  font-size: 8.5px;
+  font-size: 7px;
   font-weight: 400;
-  letter-spacing: 0.18em;
+  letter-spacing: 0.16em;
+  line-height: 1;
   text-transform: uppercase;
+  white-space: nowrap;
+  opacity: 0.75;
 }
 
 .top-controls {
@@ -143,6 +158,28 @@ button {
   border-color: var(--accent-amber);
   color: var(--accent-amber);
   box-shadow: 0 0 6px rgba(255, 184, 77, 0.35);
+}
+
+/* Webhook active indicator (plan 05) — visible in the topbar even with the
+   drawer closed, per 00-CONTEXT.md's local-first rule: an always-on-by-accident
+   feature would be unforgivable, so it must be impossible to miss while it runs.
+   Red rather than the amber used for pin/AEC: those are ordinary preferences,
+   this is the one control that sends data off the machine. */
+.pin-btn.webhook-on {
+  border-color: var(--accent-red);
+  color: #ff7373;
+  box-shadow: 0 0 6px rgba(255, 64, 64, 0.4);
+  animation: webhook-pulse 2.4s ease-in-out infinite;
+}
+
+@keyframes webhook-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
 }
 
 .close-btn {
@@ -265,6 +302,7 @@ button,
 
 /* LCD */
 .lcd {
+  flex: none;
   position: relative;
   display: grid;
   grid-template-columns: auto 1fr;
@@ -507,8 +545,77 @@ button,
   letter-spacing: 0.06em;
 }
 
+/* idle reminder (plan 11) — covers the LCD instead of adding a row: the closed
+   window is only 240px tall and pushing the transport controls out of view to
+   ask a question would be worse than the question itself. */
+.lcd-idle {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 10px;
+  background: linear-gradient(180deg, rgba(6, 16, 10, 0.96) 0%, rgba(12, 26, 16, 0.98) 100%);
+  text-align: center;
+}
+
+.lcd-idle-title {
+  color: var(--accent-amber);
+  font-family: "Press Start 2P", monospace;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  line-height: 1.4;
+  text-shadow: 0 0 6px rgba(255, 184, 77, 0.5);
+}
+
+.lcd-idle-sub {
+  color: var(--lcd-dim);
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.lcd-idle-actions {
+  display: inline-flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.lcd-idle-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--lcd-dim);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--lcd-fg-bright);
+  cursor: pointer;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.lcd-idle-btn:hover {
+  border-color: var(--lcd-fg-bright);
+  box-shadow: 0 0 6px rgba(var(--lcd-glow-rgb), 0.3);
+}
+
+.lcd-idle-btn.stop {
+  border-color: rgba(255, 64, 64, 0.6);
+  color: #ff7373;
+}
+
+.lcd-idle-btn.stop:hover {
+  border-color: var(--accent-red);
+  box-shadow: 0 0 6px rgba(255, 64, 64, 0.35);
+}
+
 /* controls row */
 .controls {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -591,6 +698,40 @@ button,
   text-shadow: 0 0 4px rgba(var(--lcd-glow-rgb), 0.7);
 }
 
+.ctl.mark {
+  flex: 0 0 auto;
+  width: 40px;
+  color: var(--accent-amber);
+}
+
+/* Screenshot (plan 13). Same amber family as the mark it produces — a capture
+   is a mark with an image attached, not a separate kind of thing. */
+.ctl.shot {
+  flex: 0 0 auto;
+  width: 40px;
+  color: var(--accent-amber);
+}
+
+/* Brief pulse on the mark button itself when `mark-added` fires — the tray
+   and the global shortcut can trigger this without this button ever being
+   clicked, so the feedback has to work even though it wasn't "pressed". */
+.ctl.mark.flash,
+.ctl.shot.flash {
+  animation: mark-flash 0.35s ease-out;
+}
+
+@keyframes mark-flash {
+  0% {
+    box-shadow: 0 0 0 rgba(255, 184, 77, 0);
+  }
+  30% {
+    box-shadow: 0 0 10px rgba(255, 184, 77, 0.8);
+  }
+  100% {
+    box-shadow: 0 0 0 rgba(255, 184, 77, 0);
+  }
+}
+
 .ctl-sep {
   width: 1px;
   height: 24px;
@@ -601,21 +742,35 @@ button,
 
 /* drawer */
 .drawer {
+  display: flex;
   overflow: hidden;
   max-height: 0;
+  /* The panes inside scroll, so this must be free to shrink below their content.
+     Sizing them off a fixed 520px instead is what clipped the tail of the longest
+     one (Setup › PATHS) with no way to scroll to it: the open drawer only ever
+     gets the ~450px the 700px window has left over. */
+  min-height: 0;
   margin-top: 0;
   transition:
     max-height 0.35s cubic-bezier(0.4, 0, 0.2, 1),
     margin-top 0.35s;
 }
 
+/* Basis 0, not auto: the drawer takes the height left over by the fixed parts
+   above it. With an auto basis a long transcript would make the whole column
+   overflow and flexbox would take the difference out of the LCD instead. */
 .drawer.open {
+  flex: 1 1 0;
   max-height: 520px;
   margin-top: 10px;
 }
 
 .drawer-inner {
   position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
   overflow: hidden;
   border: 1px solid #000;
   border-radius: 4px;
@@ -641,8 +796,10 @@ button,
   position: relative;
   z-index: 2;
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 7px 10px;
   border-bottom: 1px solid color-mix(in oklch, var(--lcd-bg), white 6%);
   color: var(--lcd-fg-bright);
@@ -652,28 +809,25 @@ button,
   text-shadow: 0 0 4px rgba(var(--lcd-glow-rgb), 0.5);
 }
 
+/* The title shrinks and ellipsises; the controls next to it never do. At 472px
+   there is not enough room for both to keep their intrinsic width, and letting
+   the title win is what made it overlap the buttons. */
 .drawer-head .crumbs {
   display: flex;
+  flex: 0 1 auto;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
-.drawer-head .crumbs button {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--lcd-dim);
-  cursor: pointer;
-  font: inherit;
-  letter-spacing: inherit;
-}
-
-.drawer-head .crumbs button:hover {
-  color: var(--lcd-fg-bright);
-}
-
-.drawer-head .crumbs .sep {
-  color: var(--lcd-dim);
+.drawer-head .head-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
 }
 
 .drawer-head .close {
@@ -692,7 +846,8 @@ button,
 }
 
 .drawer-head .head-btn {
-  padding: 1px 6px;
+  flex: none;
+  padding: 2px 6px;
   border: 1px solid var(--lcd-dim);
   border-radius: 2px;
   background: transparent;
@@ -701,12 +856,21 @@ button,
   font-family: "IBM Plex Mono", monospace;
   font-size: 9px;
   letter-spacing: 0.1em;
+  line-height: 1.2;
+  /* One line, always: "REVEAL ↗" wrapping in two was making the whole head row
+     taller than the buttons next to it. */
+  white-space: nowrap;
   text-shadow: 0 0 4px rgba(var(--lcd-glow-rgb), 0.3);
 }
 
-.drawer-head .head-btn:hover {
+.drawer-head .head-btn:hover:not(:disabled) {
   border-color: var(--lcd-fg-bright);
   color: var(--lcd-fg-bright);
+}
+
+.drawer-head .head-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .drawer-head .close:hover {
@@ -718,7 +882,8 @@ button,
 .files-list {
   position: relative;
   z-index: 2;
-  max-height: 420px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   scrollbar-color: var(--lcd-dim) transparent;
   scrollbar-width: thin;
@@ -735,7 +900,8 @@ button,
 
 .files-head {
   display: grid;
-  grid-template-columns: 70px 1fr 60px 26px;
+  flex: none;
+  grid-template-columns: 70px 1fr 60px 46px;
   gap: 8px;
   padding: 4px 10px;
   border-bottom: 1px dashed var(--lcd-dimmer);
@@ -748,7 +914,7 @@ button,
 
 .file-row {
   display: grid;
-  grid-template-columns: 70px 1fr 60px 26px;
+  grid-template-columns: 70px 1fr 60px 46px;
   gap: 8px;
   align-items: center;
   padding: 6px 10px;
@@ -788,6 +954,14 @@ button,
   opacity: 0.7;
 }
 
+/* Imported files (plan 08) get a distinct marker instead of the recorder's
+   ► glyph, using the same grid cell — no new layout, just a different
+   before-content for rows the drawer already renders. */
+.file-row.imported .name::before {
+  content: "⇩ ";
+  opacity: 0.7;
+}
+
 .file-row .dur {
   color: var(--lcd-fg);
   font-size: 13px;
@@ -819,6 +993,36 @@ button,
   color: var(--lcd-fg-bright);
 }
 
+/* Second per-row action (plan 05's resend), alongside the existing reveal
+   button — both share `.go`'s base look, this just gives them their own
+   flex box so the last grid column can hold two icons instead of one. */
+.file-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.file-row .go.resend:hover {
+  color: var(--accent-amber);
+  text-shadow: 0 0 6px rgba(255, 184, 77, 0.5);
+}
+
+/* Destructive row action. Neutral until hovered so a row of files does not read
+   as a row of warnings, then red — and once armed it stays red, because at that
+   point the next click actually deletes something. */
+.file-row .go.danger:hover {
+  color: var(--accent-red, #ff6b6b);
+  text-shadow: 0 0 6px rgba(255, 107, 107, 0.5);
+}
+
+.file-row .go.danger.armed,
+.file-row:hover .go.danger.armed {
+  color: var(--accent-red, #ff6b6b);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+
 .files-empty {
   position: relative;
   z-index: 2;
@@ -834,12 +1038,14 @@ button,
   position: relative;
   z-index: 2;
   display: flex;
+  flex: 1;
   flex-direction: column;
-  max-height: 480px;
+  min-height: 0;
 }
 
 .transcript-meta {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 12px;
@@ -904,7 +1110,8 @@ button,
 }
 
 .transcript-body {
-  max-height: 360px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 8px 10px 10px;
   font-family: "VT323", "IBM Plex Mono", monospace;
@@ -941,7 +1148,125 @@ button,
   text-shadow: 0 0 3px rgba(var(--lcd-glow-rgb), 0.25);
 }
 
+/* Speaker marker: one glyph wide so it costs no column width, using the
+   existing brightness ramp rather than a new palette. */
+.t-line .spk {
+  flex: 0 0 auto;
+  width: 1ch;
+  font-size: 12px;
+  color: var(--lcd-dim);
+}
+
+.t-line.speaker-me .spk {
+  color: var(--lcd-fg);
+}
+
+.t-line.speaker-them .text {
+  color: var(--lcd-fg);
+  text-shadow: none;
+}
+
+/* Bookmarked moment — inline next to the segment it anchored to, same
+   pill language as .lang-pill/.model-status so it reads as "part of the
+   family" rather than a new visual vocabulary. */
+/* Marks and screenshots get their own row under the segment they belong to.
+   Inline after the text they wrapped mid-sentence and a thumbnail dragged the
+   line height around; on their own row the transcript stays a clean column and
+   the marks read as annotations on it. The hidden timestamp in the markup keeps
+   this row aligned with the text column above it. */
+.t-line.t-marks {
+  margin-top: -1px;
+  margin-bottom: 4px;
+}
+
+.t-line.t-marks .ts {
+  visibility: hidden;
+}
+
+.t-marks-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mark-pill {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border: 1px solid var(--accent-amber);
+  border-radius: 8px;
+  background: rgba(255, 184, 77, 0.1);
+  color: var(--accent-amber);
+  cursor: pointer;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.mark-pill:hover {
+  background: rgba(255, 184, 77, 0.2);
+}
+
+/* Thumbnail of a mark's screenshot. Capped in both axes: a full-screen capture
+   is far wider than the 472 px window, and letting it set the row height would
+   push the transcript itself off screen. */
+.mark-shot {
+  flex: 0 0 auto;
+  padding: 0;
+  border: 1px solid var(--accent-amber);
+  border-radius: 4px;
+  background: var(--lcd-bg-deep);
+  cursor: pointer;
+  line-height: 0;
+  overflow: hidden;
+}
+
+.mark-shot img {
+  display: block;
+  width: auto;
+  max-width: 120px;
+  height: auto;
+  max-height: 68px;
+  object-fit: contain;
+}
+
+.mark-shot:hover {
+  box-shadow: 0 0 6px rgba(255, 184, 77, 0.6);
+}
+
+.mark-pill-input {
+  flex: 0 0 auto;
+  width: 9em;
+  padding: 0 5px;
+  border: 1px solid var(--accent-amber);
+  border-radius: 8px;
+  background: var(--lcd-bg-deep);
+  color: var(--lcd-fg-bright);
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 10px;
+}
+
+.mark-pill-input:focus {
+  outline: none;
+}
+
+/* Marks that didn't land inside or near any segment (e.g. silence with zero
+   recognized segments) — shown with their raw timestamp, not attached to
+   any paragraph, per plan 07 §3.3. */
+.marks-unanchored {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 10px 0;
+}
+
 .transcript-empty {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   padding: 14px 12px;
   color: var(--lcd-dim);
   font-family: "VT323", monospace;
@@ -980,8 +1305,9 @@ button,
   position: relative;
   z-index: 2;
   display: flex;
+  flex: 1;
   flex-direction: column;
-  max-height: 480px;
+  min-height: 0;
   overflow-y: auto;
   padding: 10px 12px 12px;
   scrollbar-color: var(--lcd-dim) transparent;
@@ -997,13 +1323,26 @@ button,
   border-radius: 3px;
 }
 
+/* Each setting group is its own recessed panel with a titled header strip:
+   eight of them stacked in one scroll needed a hard edge to be told apart, and
+   an inset panel is the only separation the LCD language already has (same
+   treatment as .lcd / .drawer-inner, one step darker than the drawer). */
 .setup-section {
-  margin-bottom: 10px;
+  flex: none;
+  margin-bottom: 12px;
+  padding: 0 9px 8px;
+  border: 1px solid var(--lcd-dimmer);
+  border-radius: 3px;
+  background: var(--lcd-bg-deep);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5) inset;
 }
 
 .setup-section-title {
   display: block;
-  margin-bottom: 6px;
+  margin: 0 -9px 8px;
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--lcd-dimmer);
+  background: rgba(var(--lcd-glow-rgb), 0.05);
   color: var(--lcd-fg-bright);
   font-family: "Press Start 2P", monospace;
   font-size: 9px;
@@ -1039,6 +1378,7 @@ button,
   font-size: 9.5px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+  white-space: nowrap;
 }
 
 .setup-row-actions-inline {
@@ -1068,6 +1408,139 @@ button,
   font-family: "VT323", monospace;
   font-size: 11px;
   text-align: right;
+}
+
+/* A hotkey row's failure note: below the row rather than inline in its flex
+   line, since 472px is not wide enough to fit both. */
+.setup-hint.block {
+  display: block;
+  flex: none;
+  margin: 0 0 4px;
+  text-align: left;
+}
+
+.setup-hint.bad {
+  color: #ff7373;
+  text-shadow: 0 0 4px rgba(255, 64, 64, 0.4);
+}
+
+.setup-item {
+  margin-bottom: 2px;
+}
+
+/* A hotkey whose registration failed — someone else already holds that
+   combination (00-CONTEXT.md: never fail silently). */
+.setup-row.error {
+  padding: 3px 4px;
+  border-radius: 2px;
+  background: rgba(255, 64, 64, 0.06);
+}
+
+.setup-input {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--lcd-fg);
+  border-radius: 2px;
+  background: var(--lcd-bg-deep);
+  color: var(--lcd-fg-bright);
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+
+.setup-input:focus {
+  outline: none;
+  box-shadow: 0 0 6px rgba(125, 255, 154, 0.35);
+}
+
+.setup-select {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--lcd-dim);
+  border-radius: 2px;
+  background: var(--lcd-bg-deep);
+  color: var(--lcd-fg-bright);
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+
+.setup-select:focus {
+  outline: none;
+  box-shadow: 0 0 6px rgba(125, 255, 154, 0.35);
+}
+
+/* Enabled/disabled switch (webhook, plan 05). Off is styled like an ordinary
+   .setup-btn; on turns red, same language as .webhook-on in the topbar — this
+   is the control that flips the one "data leaves the machine" feature. */
+.setup-toggle {
+  padding: 2px 10px;
+  border: 1px solid var(--lcd-dim);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--lcd-dim);
+  cursor: pointer;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 9.5px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.setup-toggle:hover {
+  border-color: var(--lcd-fg-bright);
+  color: var(--lcd-fg-bright);
+}
+
+.setup-toggle.on {
+  border-color: var(--accent-red);
+  color: #ff7373;
+  box-shadow: 0 0 6px rgba(255, 64, 64, 0.35);
+}
+
+/* An "on" that is not a warning: red is reserved for the webhook, where being
+   enabled is the moment recordings start leaving the machine. */
+.setup-toggle.safe.on {
+  border-color: var(--lcd-fg);
+  color: var(--lcd-fg-bright);
+  box-shadow: 0 0 6px rgba(var(--lcd-glow-rgb), 0.3);
+}
+
+.webhook-log {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--lcd-dimmer);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.webhook-log-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--lcd-dim);
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+}
+
+.webhook-log-row span:first-child {
+  color: var(--lcd-fg);
+  text-transform: uppercase;
+}
+
+.webhook-log-sent span:last-child {
+  color: var(--lcd-fg-bright);
+}
+
+.webhook-log-retrying span:last-child {
+  color: var(--accent-amber);
+}
+
+.webhook-log-failed span:last-child {
+  color: #ff7373;
 }
 
 .setup-key {
@@ -1113,9 +1586,11 @@ button,
   gap: 4px;
 }
 
+/* Five columns: radio, name, size, state (ready / download / progress), and a
+   trailing slot that holds either the delete button or the download's cancel. */
 .model-row {
   display: grid;
-  grid-template-columns: 18px 1fr 70px minmax(80px, auto);
+  grid-template-columns: 18px 1fr 66px minmax(74px, auto) auto;
   align-items: center;
   gap: 8px;
   padding: 4px 6px;
@@ -1149,8 +1624,28 @@ button,
 }
 
 .model-name {
+  min-width: 0;
+  overflow: hidden;
   color: var(--lcd-fg-bright);
+  text-overflow: ellipsis;
   text-shadow: 0 0 3px rgba(var(--lcd-glow-rgb), 0.25);
+  white-space: nowrap;
+}
+
+/* Marks a model the user imported themselves: it has no preset behind it, so
+   nothing guarantees its size, language coverage or quality. */
+.model-tag {
+  margin-left: 5px;
+  padding: 0 4px;
+  border: 1px solid var(--lcd-dimmer);
+  border-radius: 2px;
+  color: var(--lcd-dim);
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 8.5px;
+  letter-spacing: 0.08em;
+  text-shadow: none;
+  text-transform: uppercase;
+  vertical-align: middle;
 }
 
 .model-size {
@@ -1191,6 +1686,19 @@ button,
   cursor: not-allowed;
 }
 
+/* The armed state of the delete button, same red language as .setup-btn.danger. */
+.model-btn.danger {
+  border-color: var(--accent-red);
+  color: #ffd6d6;
+  background: rgba(255, 64, 64, 0.08);
+}
+
+.model-btn.danger:hover:not(:disabled) {
+  border-color: var(--accent-red);
+  color: #fff;
+  background: rgba(255, 64, 64, 0.16);
+}
+
 .model-progress {
   position: relative;
   height: 18px;
@@ -1223,8 +1731,11 @@ button,
 
 .transcript-foot {
   display: flex;
+  flex: none;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 4px 8px;
   padding: 6px 10px;
   border-top: 1px solid color-mix(in oklch, var(--lcd-bg), white 4%);
   color: var(--lcd-dim);
@@ -1235,6 +1746,7 @@ button,
 
 .t-status {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 5px;
 }
@@ -1250,7 +1762,40 @@ button,
 
 .t-actions {
   display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
   gap: 6px;
+}
+
+/* Model for the next pass (plan 10 §3.4). Wide enough for the longest preset
+   label ("Large v3 Turbo q5") — a native select clips its text instead of
+   ellipsising it, so anything narrower simply hides which model is selected.
+   The row wraps rather than overflowing the 472px window. */
+.t-model {
+  max-width: 140px;
+  padding: 2px 4px;
+  border: 1px solid var(--lcd-dim);
+  border-radius: 2px;
+  background: var(--lcd-bg-deep);
+  color: var(--lcd-fg);
+  cursor: pointer;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+}
+
+.t-model:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+/* Groups REDO/COPY apart from the MD/SRT/VTT export buttons without a label. */
+.t-actions-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--lcd-dimmer);
 }
 
 .t-actions button {
@@ -1263,6 +1808,8 @@ button,
   font-family: "IBM Plex Mono", monospace;
   font-size: 9.5px;
   letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
 }
 
 .t-actions button:hover:not(:disabled) {
@@ -1277,6 +1824,7 @@ button,
 
 /* device foot */
 .device-foot {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1347,6 +1895,7 @@ button,
   text-shadow: 0 0 3px rgba(var(--lcd-glow-rgb), 0.25);
 }
 
+.toast-reveal,
 .toast-x {
   appearance: none;
   flex: 0 0 auto;
@@ -1360,6 +1909,7 @@ button,
   line-height: 1;
 }
 
+.toast-reveal:hover,
 .toast-x:hover {
   color: var(--lcd-fg-bright);
 }
@@ -1391,6 +1941,28 @@ button,
   color: var(--lcd-fg-bright);
 }
 
+/* Nothing failed, but the action deserves the same weight as an error — right
+   now only the webhook's enabled toggle (00-CONTEXT.md: local-first is the
+   one thing this app cannot get wrong). */
+.toast-warn {
+  border-color: rgba(255, 184, 77, 0.6);
+  background: linear-gradient(180deg, #241705 0%, #140d02 100%);
+  box-shadow:
+    0 0 0 1px rgba(255, 184, 77, 0.18) inset,
+    0 4px 14px rgba(0, 0, 0, 0.6),
+    0 0 16px rgba(255, 184, 77, 0.22);
+}
+
+.toast-warn .toast-kind {
+  color: var(--accent-amber);
+  text-shadow: 0 0 4px rgba(255, 184, 77, 0.5);
+}
+
+.toast-warn .toast-msg {
+  color: #ffe9c2;
+  text-shadow: 0 0 3px rgba(255, 184, 77, 0.2);
+}
+
 @keyframes toast-in {
   from {
     opacity: 0;
@@ -1407,4 +1979,341 @@ button,
     opacity: 0;
     transform: translateY(-4px) scale(0.97);
   }
+}
+
+/* --- Summarization (plan 06) --------------------------------------------- */
+
+/* TRANSCRIPT / SUMMARY sub-tabs in the transcript drawer's crumb bar, styled
+   like .lang-pill's on-state rather than a second .setup-toggle — these pick
+   a view, they don't flip a setting. */
+.transcript-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.drawer-head .head-btn.on {
+  border-color: var(--lcd-fg-bright);
+  background: rgba(125, 255, 154, 0.12);
+  color: var(--lcd-fg-bright);
+  text-shadow: 0 0 4px rgba(var(--lcd-glow-rgb), 0.5);
+}
+
+/* The "leaving this machine" banner (§3.3): amber, not the red `.setup-hint.bad`
+   the webhook feature uses for its own always-remote warning — summarization
+   is local by default, so a non-local provider here is a milder heads-up than
+   webhook's "the one thing Rekk does that isn't local-first". Persistent, not
+   a one-off toast: shown in Setup and repeated in the transcript drawer,
+   visible before *and* during generation. */
+.provider-warning {
+  flex: none;
+  margin: 0 0 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--accent-amber);
+  border-radius: 2px;
+  background: rgba(255, 184, 77, 0.08);
+  color: var(--accent-amber);
+  font-family: "VT323", monospace;
+  font-size: 12px;
+  line-height: 1.3;
+  text-shadow: 0 0 4px rgba(255, 184, 77, 0.3);
+}
+
+.summary-view {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 8px 10px 0;
+}
+
+.summary-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-color: var(--lcd-dim) transparent;
+  scrollbar-width: thin;
+}
+
+.summary-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.summary-body::-webkit-scrollbar-thumb {
+  background: var(--lcd-dim);
+  border-radius: 3px;
+}
+
+.summary-narrative {
+  color: var(--lcd-fg);
+  font-family: "VT323", monospace;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.summary-narrative p {
+  margin: 0 0 8px;
+}
+
+.summary-points {
+  margin: 0 0 10px;
+  padding: 0;
+  list-style: none;
+  color: var(--lcd-fg-bright);
+  font-family: "VT323", monospace;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.summary-points li {
+  text-shadow: 0 0 3px rgba(var(--lcd-glow-rgb), 0.3);
+}
+
+.summary-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.summary-action-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 3px 6px;
+  border: 1px solid var(--lcd-dimmer);
+  border-radius: 2px;
+}
+
+.summary-action-owner {
+  flex: none;
+  min-width: 32px;
+  color: var(--lcd-dim);
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+}
+
+.summary-action-text {
+  color: var(--lcd-fg-bright);
+  font-family: "VT323", monospace;
+  font-size: 13px;
+}
+
+/* Streaming preview shown while a chunk/reduce call is in flight (§3.4) —
+   keeps the 472px window from sitting silent for the 30-90s a real model
+   can take. */
+.summary-stream {
+  margin: 8px 4px 0;
+  padding: 6px 8px;
+  border: 1px dashed var(--lcd-dimmer);
+  border-radius: 2px;
+  overflow-y: auto;
+  max-height: 160px;
+  color: var(--lcd-dim);
+  font-family: "VT323", monospace;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  text-align: left;
+}
+
+/* --- Pinned mini strip (plan 14 §3.1) ------------------------------------
+   Same LCD chassis as the full window, squeezed into one row: brand, live
+   wave, MM:SS, record/stop, mark, capture, unpin. Meant to sit on top of a
+   shared screen, so it stays as short as its controls allow and lets the wave
+   absorb whatever width is left. */
+.stage.mini {
+  padding: 0;
+}
+
+.mini-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 100vh;
+  padding: 0 8px;
+  border: 1px solid var(--case-edge);
+  border-radius: 8px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklch, var(--case), white 4%) 0%,
+    var(--case) 45%,
+    color-mix(in oklch, var(--case), black 18%) 100%
+  );
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.07) inset,
+    0 -1px 0 rgba(0, 0, 0, 0.5) inset,
+    0 0 0 1px rgba(0, 0, 0, 0.4);
+}
+
+.mini-brand {
+  flex: none;
+  color: var(--ink-dim);
+  font-family: "Press Start 2P", monospace;
+  font-size: 8px;
+  letter-spacing: 0.04em;
+}
+
+.state-rec .mini-brand {
+  color: var(--accent-red);
+}
+
+/* The one elastic element: everything else is fixed, so the strip's width only
+   decides how many columns of wave there are. */
+.mini-wave {
+  flex: 1 1 auto;
+  min-width: 34px;
+  overflow: hidden;
+  padding: 2px 4px;
+  border-radius: 3px;
+  background: var(--lcd-bg-deep);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55) inset;
+}
+
+.mini-wave pre {
+  margin: 0;
+  overflow: hidden;
+  color: var(--lcd-fg-bright);
+  font-family: "VT323", "IBM Plex Mono", monospace;
+  font-size: 12px;
+  line-height: 1.1;
+  text-shadow: 0 0 4px rgba(var(--lcd-glow-rgb), 0.55);
+  white-space: pre;
+}
+
+.mini-time {
+  flex: none;
+  color: var(--lcd-fg-bright);
+  font-family: "Press Start 2P", monospace;
+  font-size: 9px;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  text-shadow:
+    0 0 1px currentColor,
+    0 0 6px rgba(var(--lcd-glow-rgb), 0.6);
+}
+
+.mini-controls {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mini-btn {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 4px;
+  background: linear-gradient(180deg, #3a3a3e 0%, #28282c 50%, #1c1c20 100%);
+  color: #e8e8ea;
+  cursor: pointer;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 11px;
+  line-height: 1;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.16) inset,
+    0 -2px 2px rgba(0, 0, 0, 0.55) inset,
+    0 1px 0 rgba(0, 0, 0, 0.5);
+}
+
+.mini-btn:hover:not(:disabled) {
+  background: linear-gradient(180deg, #444448 0%, #2c2c30 50%, #1e1e22 100%);
+}
+
+.mini-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.mini-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.mini-btn.rec {
+  color: #ff5c5c;
+}
+
+.mini-btn.rec.armed {
+  box-shadow:
+    0 0 0 1px rgba(255, 64, 64, 0.5) inset,
+    0 0 8px rgba(255, 64, 64, 0.45);
+}
+
+.mini-btn.rec.armed-pause {
+  box-shadow:
+    0 0 0 1px rgba(255, 184, 77, 0.5) inset,
+    0 0 8px rgba(255, 184, 77, 0.4);
+}
+
+.mini-btn.mark,
+.mini-btn.shot {
+  color: var(--accent-amber);
+}
+
+.mini-btn.unpin {
+  color: var(--accent-amber);
+  font-size: 12px;
+}
+
+/* Same pulse as the full window's mark button — with the drawer closed and a
+   call being shared, this flash is the only "it registered" there is. */
+/* The whole strip pulses, not just the button. While screen-sharing this strip
+   is the only Rekk surface in view and the user's attention is on the call — a
+   0.35s shadow on a 20px button is not something you catch out of the corner of
+   your eye. Amber for a mark, green for a capture, so which one landed is
+   readable without looking straight at it. */
+.mini-strip.flash-mark {
+  animation: strip-flash-mark 0.6s ease-out;
+}
+
+.mini-strip.flash-shot {
+  animation: strip-flash-shot 0.6s ease-out;
+}
+
+@keyframes strip-flash-mark {
+  0% {
+    border-color: var(--accent-amber);
+    box-shadow: 0 0 0 rgba(255, 184, 77, 0);
+  }
+  15% {
+    border-color: var(--accent-amber);
+    box-shadow:
+      0 0 18px rgba(255, 184, 77, 0.85),
+      inset 0 0 12px rgba(255, 184, 77, 0.35);
+  }
+  100% {
+    border-color: var(--case-edge);
+    box-shadow: 0 0 0 rgba(255, 184, 77, 0);
+  }
+}
+
+@keyframes strip-flash-shot {
+  0% {
+    border-color: var(--lcd-fg);
+    box-shadow: 0 0 0 rgba(var(--lcd-glow-rgb), 0);
+  }
+  15% {
+    border-color: var(--lcd-fg);
+    box-shadow:
+      0 0 18px rgba(var(--lcd-glow-rgb), 0.85),
+      inset 0 0 12px rgba(var(--lcd-glow-rgb), 0.35);
+  }
+  100% {
+    border-color: var(--case-edge);
+    box-shadow: 0 0 0 rgba(var(--lcd-glow-rgb), 0);
+  }
+}
+
+.mini-btn.mark.flash,
+.mini-btn.shot.flash {
+  animation: mark-flash 0.35s ease-out;
 }
