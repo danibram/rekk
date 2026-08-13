@@ -112,6 +112,296 @@ pub(crate) struct Mark {
     pub image: Option<String>,
 }
 
+// --- Idle reminder (plan 11) ------------------------------------------------
+
+/// RMS below which a block counts as silence.
+///
+/// Measured on the **raw** signal — mic before the echo canceller and the
+/// adaptive gain controller, system audio exactly as ScreenCaptureKit hands it
+/// over. The AGC in `capture_config` lifts a weak input by up to 50 dB, so on
+/// the processed signal a genuinely silent room sits near the top of the meter
+/// and a detector watching it would never see silence at all (plan 11 §3.1).
+///
+/// ≈ -50 dBFS: comfortably above the self-noise and room tone of a laptop or
+/// headset mic at unity gain, and far below any speech, even from across a
+/// room. Erring low is the safe direction: room tone counted as activity only
+/// means no warning, while a threshold above real speech would interrupt a
+/// meeting to ask whether it is still happening.
+const IDLE_RMS_THRESHOLD: f32 = 0.003;
+
+/// Snapshot of `config.idle_reminder`, refreshed on save and on
+/// `start_recording`. The audio callback cannot take the config mutex.
+static IDLE_ENABLED: AtomicBool = AtomicBool::new(true);
+static IDLE_LIMIT_MS: AtomicU64 = AtomicU64::new(10 * 60 * 1_000);
+
+/// Live detector state. Owned by the mic callback (the only writer during a
+/// recording), which is why plain relaxed atomics are enough here.
+static IDLE_SILENT_MS: AtomicU64 = AtomicU64::new(0);
+static IDLE_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Payload of the `recording-idle` event.
+#[derive(Serialize, Clone)]
+struct IdleWarning {
+    silent_ms: u64,
+    /// Total length of the recording so far, to give the warning some context.
+    elapsed_ms: u128,
+}
+
+/// The silence detector, as a pure state machine so it can be tested over a
+/// synthetic sequence of levels without any audio (plan 11 §7).
+///
+/// Energy with hysteresis rather than a VAD: the question is not "is someone
+/// speaking right now?" but "has anything happened in the last ten minutes?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct IdleState {
+    silent_ms: u64,
+    /// Latched once a warning fires and only cleared by real activity, so a long
+    /// deliberately-silent recording is asked about once and never again
+    /// (plan 11 §3.4).
+    warned: bool,
+}
+
+impl IdleState {
+    /// Folds one block of raw levels in. Returns the next state and whether this
+    /// block is the one that should raise the warning.
+    fn observe(
+        self,
+        mic_rms: f32,
+        system_rms: f32,
+        paused: bool,
+        dt_ms: u64,
+        threshold: f32,
+        limit_ms: u64,
+    ) -> (Self, bool) {
+        // Pausing freezes the counter instead of resetting it: the user already
+        // knows nothing is being recorded, and a pause should not buy a fresh
+        // silent window either.
+        if paused {
+            return (self, false);
+        }
+
+        if mic_rms.max(system_rms) > threshold {
+            return (Self::default(), false);
+        }
+
+        let silent_ms = self.silent_ms.saturating_add(dt_ms);
+        let fire = !self.warned && silent_ms >= limit_ms;
+        (
+            Self {
+                silent_ms,
+                warned: self.warned || fire,
+            },
+            fire,
+        )
+    }
+
+    /// "Keep recording": forget the silence accumulated so far, but stay latched
+    /// — this is still the same silent stretch, and re-asking in another ten
+    /// minutes is exactly the nagging §3.4 rules out.
+    fn dismissed(self) -> Self {
+        Self {
+            silent_ms: 0,
+            warned: true,
+        }
+    }
+}
+
+fn load_idle_state() -> IdleState {
+    IdleState {
+        silent_ms: IDLE_SILENT_MS.load(Ordering::Relaxed),
+        warned: IDLE_WARNED.load(Ordering::Relaxed),
+    }
+}
+
+fn store_idle_state(state: IdleState) {
+    IDLE_SILENT_MS.store(state.silent_ms, Ordering::Relaxed);
+    IDLE_WARNED.store(state.warned, Ordering::Relaxed);
+}
+
+fn apply_idle_config(config: &config::IdleReminderConfig) {
+    IDLE_ENABLED.store(config.enabled, Ordering::Relaxed);
+    IDLE_LIMIT_MS.store(config.minutes as u64 * 60_000, Ordering::Relaxed);
+}
+
+fn reset_idle_state() {
+    store_idle_state(IdleState::default());
+}
+
+/// Runs the detector over one callback's worth of audio and, if this is the
+/// block that trips it, raises the warning.
+///
+/// Called from the mic callback, so it must never block: showing the window and
+/// emitting go to a short-lived thread rather than happening here.
+fn note_idle_block(app: &AppHandle, levels: &BlockLevels, paused: bool, dt_ms: u64, elapsed_ms: u128) {
+    if !IDLE_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let (next, fire) = load_idle_state().observe(
+        levels.raw_mic_rms,
+        levels.raw_system_rms,
+        paused,
+        dt_ms,
+        IDLE_RMS_THRESHOLD,
+        IDLE_LIMIT_MS.load(Ordering::Relaxed),
+    );
+    store_idle_state(next);
+
+    if !fire {
+        return;
+    }
+
+    let app = app.clone();
+    let warning = IdleWarning {
+        silent_ms: next.silent_ms,
+        elapsed_ms,
+    };
+    std::thread::spawn(move || {
+        // Emitted before the window moves so the banner is already in place when
+        // it appears.
+        let _ = app.emit("recording-idle", warning);
+        if let Some(window) = app.get_webview_window("main") {
+            // The window may be hidden in the tray (plan 07 §3.6) or minimized.
+            // No temporary always-on-top: the user's own pin toggle owns that
+            // flag, and there is no moment at which restoring it could not
+            // clobber a pin set while the warning was up.
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    });
+}
+
+/// Clears the warning and the silence counted so far. Never stops the
+/// recording — that is always the user's own explicit action (plan 11 §3.3).
+#[tauri::command]
+fn dismiss_idle_warning() {
+    store_idle_state(load_idle_state().dismissed());
+}
+
+#[tauri::command]
+fn get_idle_reminder_config() -> config::IdleReminderConfig {
+    config::get().idle_reminder
+}
+
+#[tauri::command]
+fn save_idle_reminder_config(config: config::IdleReminderConfig) -> Result<(), String> {
+    config::validate_idle_reminder_config(&config)?;
+    config::update_idle_reminder(config.clone())?;
+    // Takes effect on the recording already running, not just the next one.
+    apply_idle_config(&config);
+    Ok(())
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    const THRESHOLD: f32 = IDLE_RMS_THRESHOLD;
+    const LIMIT_MS: u64 = 10 * 60 * 1_000;
+    const BLOCK_MS: u64 = 10;
+
+    /// Folds a sequence of `(mic_rms, system_rms, paused)` blocks and returns the
+    /// final state plus how many times the warning fired.
+    fn feed(blocks: &[(f32, f32, bool)]) -> (IdleState, usize) {
+        let mut state = IdleState::default();
+        let mut fired = 0;
+        for &(mic, system, paused) in blocks {
+            let (next, fire) =
+                state.observe(mic, system, paused, BLOCK_MS, THRESHOLD, LIMIT_MS);
+            state = next;
+            if fire {
+                fired += 1;
+            }
+        }
+        (state, fired)
+    }
+
+    fn silence(count: usize) -> Vec<(f32, f32, bool)> {
+        vec![(0.0005, 0.0, false); count]
+    }
+
+    const BLOCKS_PER_LIMIT: usize = (LIMIT_MS / BLOCK_MS) as usize;
+
+    #[test]
+    fn continuous_silence_warns_exactly_once() {
+        // Twice the window: a second warning here would be the "reminder every N
+        // minutes" that makes people turn the feature off (§3.4).
+        let (state, fired) = feed(&silence(BLOCKS_PER_LIMIT * 2));
+        assert_eq!(fired, 1);
+        assert!(state.warned);
+    }
+
+    #[test]
+    fn a_peak_above_the_threshold_resets_the_counter() {
+        let mut blocks = silence(BLOCKS_PER_LIMIT - 1);
+        blocks.push((0.2, 0.0, false));
+        blocks.extend(silence(BLOCKS_PER_LIMIT - 1));
+        let (state, fired) = feed(&blocks);
+        assert_eq!(fired, 0, "the counter should have restarted at the peak");
+        assert_eq!(state.silent_ms, (BLOCKS_PER_LIMIT as u64 - 1) * BLOCK_MS);
+
+        // Either channel counts as activity, not just the mic.
+        let mut system_only = silence(BLOCKS_PER_LIMIT - 1);
+        system_only.push((0.0, 0.2, false));
+        system_only.extend(silence(BLOCKS_PER_LIMIT - 1));
+        assert_eq!(feed(&system_only).1, 0);
+    }
+
+    #[test]
+    fn pausing_freezes_the_counter() {
+        let mut blocks = silence(BLOCKS_PER_LIMIT / 2);
+        blocks.extend(vec![(0.0005, 0.0, true); BLOCKS_PER_LIMIT * 2]);
+        let (state, fired) = feed(&blocks);
+        assert_eq!(fired, 0, "a paused recording must never warn");
+        assert_eq!(state.silent_ms, (BLOCKS_PER_LIMIT as u64 / 2) * BLOCK_MS);
+
+        // And resuming continues from where it stopped rather than restarting.
+        let mut resumed = blocks.clone();
+        resumed.extend(silence(BLOCKS_PER_LIMIT / 2));
+        assert_eq!(feed(&resumed).1, 1);
+    }
+
+    #[test]
+    fn after_warning_it_stays_quiet_until_there_is_activity_again() {
+        let mut blocks = silence(BLOCKS_PER_LIMIT);
+        blocks.extend(silence(BLOCKS_PER_LIMIT * 3));
+        assert_eq!(feed(&blocks).1, 1);
+
+        // Real activity re-arms it, and only then can a second stretch warn.
+        let mut rearmed = silence(BLOCKS_PER_LIMIT);
+        rearmed.push((0.2, 0.0, false));
+        rearmed.extend(silence(BLOCKS_PER_LIMIT));
+        assert_eq!(feed(&rearmed).1, 2);
+    }
+
+    #[test]
+    fn dismissing_clears_the_counter_but_not_the_latch() {
+        let (state, _) = feed(&silence(BLOCKS_PER_LIMIT));
+        let state = state.dismissed();
+        assert_eq!(state.silent_ms, 0);
+
+        // "Keep recording" must not buy a second warning ten minutes later.
+        let mut state = state;
+        for _ in 0..BLOCKS_PER_LIMIT * 2 {
+            let (next, fire) = state.observe(0.0005, 0.0, false, BLOCK_MS, THRESHOLD, LIMIT_MS);
+            assert!(!fire);
+            state = next;
+        }
+    }
+
+    /// The threshold has to sit between room tone and speech, or §3.1 is moot:
+    /// too high and a quiet talker is "silence", too low and mic self-noise is
+    /// "activity" and the detector never fires.
+    #[test]
+    fn the_threshold_separates_room_tone_from_speech() {
+        let room_tone = 0.001_f32; // ≈ -60 dBFS
+        let quiet_speech = 0.01_f32; // ≈ -40 dBFS
+        assert!(room_tone < IDLE_RMS_THRESHOLD);
+        assert!(quiet_speech > IDLE_RMS_THRESHOLD);
+    }
+}
+
 
 #[cfg(target_os = "macos")]
 pub(crate) const AEC_FRAME_SIZE: usize = 480; // 10 ms @ 48 kHz
@@ -706,6 +996,8 @@ fn start_recording(app: AppHandle) -> Result<RecordingStarted, String> {
     if let Ok(mut marks) = MARKS.lock() {
         marks.clear();
     }
+    reset_idle_state();
+    apply_idle_config(&config::get().idle_reminder);
 
     #[cfg(target_os = "macos")]
     let aec_processor: SharedAecProcessor = {
@@ -860,6 +1152,7 @@ fn stop_recording(app: AppHandle) -> Result<RecordingStopped, String> {
     PAUSED.store(false, Ordering::Relaxed);
     PAUSED_OFFSET_MS.store(0, Ordering::Relaxed);
     PAUSED_BEGAN_AT_MS.store(0, Ordering::Relaxed);
+    reset_idle_state();
 
     #[cfg(target_os = "macos")]
     if let Some(capture) = recorder.system_capture {
@@ -1370,6 +1663,7 @@ where
     // Frames not yet worth a whole millisecond, carried into the next block so
     // the silence counter cannot drift on a device whose block size is not a
     // multiple of the sample rate / 1000.
+    let mut idle_frame_carry: u64 = 0;
     // Owned by the callback closure rather than by `Recorder`: the filter state
     // has to be reachable from the audio thread without taking the RECORDER
     // lock, which `stop_recording` holds while it tears this stream down.
@@ -1394,6 +1688,16 @@ where
 
                 let elapsed_ms = effective_elapsed_ms(started_at);
 
+                idle_frame_carry += levels.frames as u64;
+                let dt_ms = idle_frame_carry * 1_000 / TARGET_SAMPLE_RATE as u64;
+                idle_frame_carry -= dt_ms * TARGET_SAMPLE_RATE as u64 / 1_000;
+                note_idle_block(
+                    &app,
+                    &levels,
+                    PAUSED.load(Ordering::Relaxed),
+                    dt_ms,
+                    elapsed_ms,
+                );
 
                 if last_emit.elapsed() >= Duration::from_millis(33) {
                     let _ = app.emit(
@@ -2661,6 +2965,7 @@ pub fn run() {
     // Surfaces a corrupt config at startup rather than on the first save.
     config::init();
     apply_audio_gain(&config::get().audio);
+    apply_idle_config(&config::get().idle_reminder);
     // Any `.flac.part` still around was orphaned by a crash mid-conversion —
     // safe to drop now, before this process can start one of its own.
     sweep_orphaned_encodes();
@@ -2677,6 +2982,9 @@ pub fn run() {
             set_aec_enabled,
             mark_moment,
             set_mark_label,
+            get_idle_reminder_config,
+            save_idle_reminder_config,
+            dismiss_idle_warning,
             transcribe_recording,
             import_recording,
             list_recordings,
