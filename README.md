@@ -83,15 +83,15 @@ On first record Rekk prompts for:
 - **Microphone** — captures your voice.
 - **Screen & System Audio Recording** — required by ScreenCaptureKit to tap the audio. Rekk never reads pixels; if you only want to grant the *audio* sub-permission, see below.
 
-### Granting only system-audio access (macOS 14.4+)
+### Why the full Screen Recording permission is required
 
-If you don't want Rekk to be able to see your screen, macOS 14.4 added a sub-permission specifically for this case. After the first prompt:
+Enabling Rekk **only** under *System Audio Recording Only* does not work today, and the app will fail to capture system audio if you do.
 
-1. Open *System Settings → Privacy & Security → Screen & System Audio Recording*.
-2. Scroll down to the **System Audio Recording Only** section.
-3. Enable Rekk there and leave Rekk **disabled** in the upper "Screen & System Audio Recording" list.
+ScreenCaptureKit reaches system audio through `SCShareableContent`, which enumerates displays and windows — it is the very call that triggers the screen-recording prompt, and it needs the full grant. macOS 14.4's *System Audio Recording Only* sub-permission applies to the [Core Audio Process Tap](https://developer.apple.com/documentation/CoreAudio/capturing-system-audio-with-core-audio-taps) API (`NSAudioCaptureUsageDescription`), which Rekk does not use yet.
 
-A future migration to the [Core Audio Process Tap](https://developer.apple.com/documentation/CoreAudio/capturing-system-audio-with-core-audio-taps) API (`NSAudioCaptureUsageDescription`) would make this the default and skip the screen recording prompt entirely.
+So: enable Rekk in the upper **Screen & System Audio Recording** list. Rekk still never reads pixels — it only ever asks ScreenCaptureKit for the audio samples — but macOS has no way to grant that narrower capability for this API.
+
+Migrating to Core Audio process taps would make the audio-only grant sufficient and skip the screen-recording prompt entirely. Until then, the permission is mandatory rather than a convenience.
 
 ### Phantom permissions after a rebuild
 
