@@ -32,9 +32,27 @@ cpal = "0.17"
 dirs = "6"
 hound = "3.5"
 objc2 = "0.6"
-objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["AVCaptureDevice", "AVMediaFormat", "block2"] }
+# AVAsset/AVAssetTrack/AVAssetReader/AVAssetReaderOutput: decoding external audio/video
+# for import (plan 08). "objc2-core-media" here is objc2-av-foundation's own feature
+# name for its optional CoreMedia interop (CMSampleBuffer params on AVAssetReader),
+# not a re-export of the objc2-core-media crate below.
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["AVCaptureDevice", "AVMediaFormat", "AVAsset", "AVAssetTrack", "AVAssetReader", "AVAssetReaderOutput", "objc2-core-media", "block2"] }
+# CMSampleBuffer/CMTime: reading decoded PCM out of AVAssetReaderTrackOutput (plan 08).
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["CMSampleBuffer", "CMTime", "CMBlockBuffer", "CMBase", "objc2", "objc2-core-audio-types", "std"] }
+# AudioBufferList layout for the extraction above; also pulled in transitively by
+# screencapturekit/whisper-rs, listed explicitly since import.rs names it directly.
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["CoreAudioBaseTypes", "objc2"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "NSURL", "NSArray", "NSDictionary", "NSValue", "NSError", "NSObject"] }
 once_cell = "1.21"
+tauri-plugin-dialog = "2"
 ureq = { version = "2", default-features = false, features = ["tls"] }
+# FLAC storage (plan 09). Pure Rust on purpose: `flac-bound` wraps libFLAC over
+# FFI and would add CMake + a C compiler to a build that already compiles
+# whisper.cpp and webrtc from source. `flacenc` only encodes, so `claxon` does
+# the decoding and the STREAMINFO reads that `list_recordings` needs.
+flacenc = "0.5"
+claxon = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 screencapturekit = { version = "6", features = ["macos_13_0"] }
