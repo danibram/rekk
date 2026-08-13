@@ -1616,6 +1616,38 @@ fn cancel_model_download() {
     whisper::cancel_download();
 }
 
+/// Deletes a model from disk and, when it was the active one, repoints the
+/// config at something that still exists. Async for the same reason as
+/// `download_model`: `remove_file` on a 3 GB file is a synchronous filesystem
+/// round trip, and the config rewrite that follows is another.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn delete_model(model_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        whisper::delete_model(&model_id)?;
+        // Leaving `whisper.model` on a file that is gone would only surface at
+        // the next transcription, as an error naming a model the user already
+        // knows they deleted (plan 10 §3.1).
+        if config::get().whisper.model == model_id {
+            let remaining = whisper::model_statuses().unwrap_or_default();
+            config::set_active_model(whisper::fallback_model(&remaining))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("Delete task panicked: {err}"))?
+}
+
+/// Copies a `.bin` the user picked into the models dir. Async because the copy
+/// moves up to a few GB.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn import_model(source_path: String) -> Result<whisper::ModelStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || whisper::import_model(&PathBuf::from(source_path)))
+        .await
+        .map_err(|err| format!("Import model task panicked: {err}"))?
+}
+
 #[cfg(target_os = "macos")]
 fn run_tccutil_reset() {
     // Resets TCC entries for our bundle id so that stale "phantom" toggles
@@ -3430,6 +3462,8 @@ pub fn run() {
             download_model,
             cancel_model_download,
             cancel_transcribe,
+            delete_model,
+            import_model,
             setup_status,
             reset_permissions,
             open_privacy_settings,
