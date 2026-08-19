@@ -3594,6 +3594,7 @@ pub fn run() {
             set_storage_layout,
             config::get_config,
             config::set_whisper_settings,
+            config::set_whisper_decode_settings,
             webhook::get_webhook_config,
             webhook::save_webhook_config,
             webhook::test_webhook,

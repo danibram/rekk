@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
+use crate::config;
 use crate::paths::RecordingPaths;
 
 #[derive(Serialize, Clone, Copy)]
@@ -219,6 +220,17 @@ pub struct ImportInfo {
     pub imported_at: String,
 }
 
+/// How the transcription was decoded (plan 15 §3.7).
+///
+/// Exists for one question: looking at an old, noisy transcript and knowing
+/// whether it is worth a REDO or whether it already ran with VAD and the problem
+/// is elsewhere.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DecodeInfo {
+    pub vad: bool,
+    pub prompt: bool,
+}
+
 /// The `.json` sidecar written next to the `.wav`. Owned by this module; other
 /// features attach to `marks` and `summary`, which are round-tripped untouched.
 #[derive(Serialize, Deserialize, Clone)]
@@ -245,6 +257,11 @@ pub struct TranscriptDoc {
     /// `None` unless `source == Some("imported")`.
     #[serde(default)]
     pub import: Option<ImportInfo>,
+    /// `None` for every sidecar written before plan 15, and for one written by a
+    /// build with neither VAD nor prompt in play. Skipped when absent so those
+    /// sidecars keep round-tripping byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode: Option<DecodeInfo>,
 }
 
 pub const DOC_VERSION: u32 = 1;
@@ -286,6 +303,9 @@ pub fn write_import_sidecar(
         summary: None,
         source: Some(SOURCE_IMPORTED.to_string()),
         import: Some(info),
+        // Nothing has been decoded yet: this sidecar exists so the import shows up
+        // in the list before anyone transcribes it.
+        decode: None,
     };
     write_doc(&RecordingPaths::for_audio(wav_path), &doc)
 }
@@ -320,6 +340,69 @@ pub fn models_dir() -> Result<PathBuf, String> {
     let dir = base.join("io.dbr.rekk").join("models");
     fs::create_dir_all(&dir).map_err(|err| format!("Could not create models dir: {err}"))?;
     Ok(dir)
+}
+
+// --- Silero VAD (plan 15) ----------------------------------------------------
+
+/// Deliberately **not** a `ModelPreset`: the model list is read as "how much disk
+/// does this cost me and how good is it", and is rendered as selectable rows. A
+/// file that cannot be chosen as a transcription model does not belong there —
+/// and `fallback_model` would happily point the app at it when the active model
+/// is deleted (plan 15 §3.1).
+const VAD_MODEL_FILE: &str = "ggml-silero-v5.1.2.bin";
+
+/// A different Hugging Face repo from the Whisper weights: `ggerganov/whisper.cpp`
+/// returns 404 for this file. Which is why `download_file` below takes a full URL
+/// rather than a file name appended to one base.
+const VAD_MODEL_URL: &str =
+    "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin";
+
+/// Real `Content-Length`, same criterion as the presets above.
+const VAD_MODEL_BYTES: u64 = 885_098;
+
+/// Progress id carried by `model-download-progress` while fetching the VAD model,
+/// so the existing progress bar can label it without a second event type.
+pub const VAD_PROGRESS_ID: &str = "vad";
+
+/// Shares `models_dir()` with the Whisper weights: it is a model file, and that is
+/// where a user opening the folder expects to find it. A separate tree for 865 KB
+/// would be one more path to document in `00-CONTEXT.md`.
+pub fn vad_model_path() -> Result<PathBuf, String> {
+    Ok(models_dir()?.join(VAD_MODEL_FILE))
+}
+
+/// The VAD model's path, fetching it once if it is not on disk yet.
+///
+/// Returns `None` — never an error — when it cannot be had: the user asked to
+/// transcribe, and VAD is an improvement to *how*. Failing the whole
+/// transcription over an 865 KB file would trade a degradation for a regression
+/// (plan 15 §3.2). The caller reports the reason once and carries on.
+fn ensure_vad_model(app: &AppHandle) -> Option<PathBuf> {
+    let path = vad_model_path().ok()?;
+    if path.exists() {
+        return Some(path);
+    }
+    // A model download already holds the progress channel and the in-flight flag.
+    // Rather than queue behind it, this run simply goes without VAD.
+    if DOWNLOAD_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        eprintln!("rekk: skipping VAD model download, another download is in progress");
+        return None;
+    }
+    DOWNLOAD_CANCEL.store(false, Ordering::Relaxed);
+    set_downloading(Some(VAD_PROGRESS_ID.to_string()));
+
+    let result = download_file(app, VAD_MODEL_URL, &path, VAD_MODEL_BYTES, VAD_PROGRESS_ID);
+
+    set_downloading(None);
+    DOWNLOAD_IN_FLIGHT.store(false, Ordering::Relaxed);
+
+    match result {
+        Ok(()) => Some(path),
+        Err(err) => {
+            eprintln!("rekk: VAD model unavailable, transcribing without it: {err}");
+            None
+        }
+    }
 }
 
 /// Namespace for the ids of models the user brought in themselves. Preset ids
@@ -359,7 +442,13 @@ fn scan_imported(dir: &Path) -> Vec<ImportedModel> {
         .filter_map(|entry| {
             let path = entry.path();
             let file = path.file_name()?.to_str()?.to_string();
-            if !file.ends_with(BIN_SUFFIX) || MODELS.iter().any(|m| m.file == file) {
+            // The VAD model lives in this same directory and is a `.bin` no preset
+            // claims, so without this it would be listed as a model the user
+            // imported — and could be selected for transcription (plan 15 §3.1).
+            if !file.ends_with(BIN_SUFFIX)
+                || file == VAD_MODEL_FILE
+                || MODELS.iter().any(|m| m.file == file)
+            {
                 return None;
             }
             let meta = entry.metadata().ok()?;
@@ -613,27 +702,49 @@ fn download_model_inner(app: &AppHandle, model_id: &str) -> Result<(), String> {
         .find(|m| m.id == model_id)
         .copied()
         .ok_or_else(|| format!("Unknown model: {model_id}"))?;
-    let dir = models_dir()?;
-    let final_path = dir.join(preset.file);
-    let tmp_path = dir.join(format!("{}.part", preset.file));
-
+    let final_path = models_dir()?.join(preset.file);
     let url = format!(
         "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
         preset.file
     );
+    download_file(app, &url, &final_path, preset.bytes, model_id)
+}
+
+/// Fetches `url` into `dest`, reporting progress under `progress_id`.
+///
+/// Split out of `download_model_inner` (plan 15 §3.2) because the VAD model lives
+/// in a different Hugging Face repo, so there is no single base URL to append a
+/// file name to. Writes to `<dest>.part` and renames only on success, which is
+/// what keeps a half-download from ever being mistaken for a model — the `.part`
+/// suffix fails `scan_imported`'s `.bin` test.
+fn download_file(
+    app: &AppHandle,
+    url: &str,
+    dest: &Path,
+    expected_bytes: u64,
+    progress_id: &str,
+) -> Result<(), String> {
+    let final_path = dest.to_path_buf();
+    let tmp_path = {
+        let name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Download destination has no file name".to_string())?;
+        dest.with_file_name(format!("{name}.part"))
+    };
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(120))
         .build();
     let response = agent
-        .get(&url)
+        .get(url)
         .call()
         .map_err(|err| format!("Download request failed: {err}"))?;
     let total: u64 = response
         .header("Content-Length")
         .and_then(|v| v.parse().ok())
-        .unwrap_or(preset.bytes);
+        .unwrap_or(expected_bytes);
 
     let mut reader = response.into_reader();
     let mut file = File::create(&tmp_path)
@@ -667,7 +778,7 @@ fn download_model_inner(app: &AppHandle, model_id: &str) -> Result<(), String> {
             let _ = app.emit(
                 "model-download-progress",
                 DownloadProgress {
-                    model: model_id.to_string(),
+                    model: progress_id.to_string(),
                     downloaded,
                     total,
                 },
@@ -708,6 +819,99 @@ pub fn load_model(model_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+// --- Decode settings (plan 15) -----------------------------------------------
+
+/// Everything the decoder needs beyond model and language, resolved **once** per
+/// transcription rather than per pass: `ensure_vad_model` can hit the network, and
+/// a two-pass stereo transcription must not try twice.
+struct DecodeSettings {
+    /// `Some` only when the model is actually on disk. `enable_vad` panics if the
+    /// path was not set first (`whisper_params.rs:823`), so "wanted" is not enough.
+    vad_model: Option<PathBuf>,
+    prompt: Option<String>,
+}
+
+impl DecodeSettings {
+    fn info(&self) -> DecodeInfo {
+        DecodeInfo {
+            vad: self.vad_model.is_some(),
+            prompt: self.prompt.is_some(),
+        }
+    }
+}
+
+/// VAD tuning. Deviates from whisper.cpp's defaults because those target clips,
+/// not two-hour meetings — see plan 15 §3.4 for the reasoning behind each number.
+/// Constants rather than config: four numbers that mean nothing without that table,
+/// and a 472 px Setup screen with nowhere to put them.
+fn vad_params() -> whisper_rs::WhisperVadParams {
+    let mut params = whisper_rs::WhisperVadParams::default();
+    // 300 ms, not 100: at 100 a sentence is cut at every breath and the decoder
+    // loses the context that produces punctuation.
+    params.set_min_silence_duration(300);
+    // 200 ms, not 30: 30 ms clips the leading consonant.
+    params.set_speech_pad(200);
+    // Whisper only attends to a 30 s window, so an unbounded span is a span it
+    // cannot use.
+    params.set_max_speech_duration(20.0);
+    params
+}
+
+/// Registro ortográfico by language (plan 15 §3.5).
+///
+/// A prompt in the wrong language drags the decoder towards that language, so
+/// there is deliberately no entry for `auto`: with detection on, the price is
+/// going without this.
+fn register_prompt(language: &str) -> Option<&'static str> {
+    match language {
+        "es" => Some("Transcripción de una reunión de trabajo. Puntuación y mayúsculas correctas."),
+        "en" => Some("Transcript of a work meeting. Correct punctuation and capitalisation."),
+        _ => None,
+    }
+}
+
+/// Assembles the initial prompt: the register sentence plus the user's glossary.
+///
+/// The glossary is the half that actually moves the needle — proper nouns and
+/// acronyms — and it is kept even when the language is unknown, because a list of
+/// names biases spelling without asserting a language.
+fn build_prompt(language: &str, terms: &str) -> Option<String> {
+    let terms = terms.trim();
+    let register = register_prompt(language);
+    match (register, terms.is_empty()) {
+        (None, true) => None,
+        (None, false) => Some(terms.to_string()),
+        (Some(register), true) => Some(register.to_string()),
+        (Some(register), false) => Some(format!("{register} {terms}")),
+    }
+}
+
+/// Whether a segment is the model echoing the prompt back as if it were speech.
+///
+/// A documented failure mode of `initial_prompt`. Applied to the **first segment
+/// of a pass only**: run against every segment it would be a filter capable of
+/// swallowing real speech that happens to share vocabulary with the glossary.
+fn is_prompt_echo(text: &str, prompt: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_lowercase())
+            .collect()
+    };
+    let prompt_words = words(prompt);
+    let text_words = words(text);
+    if text_words.is_empty() || prompt_words.is_empty() {
+        return false;
+    }
+    let shared = text_words
+        .iter()
+        .filter(|w| prompt_words.contains(w))
+        .count();
+    // Share of the *segment* that came from the prompt, not the other way round:
+    // a glossary of 30 terms would never be mostly covered by one short line.
+    shared as f64 / text_words.len() as f64 >= 0.8
+}
+
 struct PassOutput {
     segments: Vec<TranscriptSegment>,
     detected_lang: String,
@@ -725,6 +929,7 @@ fn transcribe_pass(
     sel: ChannelSel,
     pass_index: usize,
     pass_total: usize,
+    decode: &DecodeSettings,
 ) -> Result<PassOutput, String> {
     load_model(model_id)?;
     let samples = read_audio_as_channel_16k_f32(path, sel)?;
@@ -775,6 +980,24 @@ fn transcribe_pass(
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
 
+    // Plan 15 §3.3 — this order is mandatory, not stylistic. `enable_vad` panics
+    // when the model path has not been set yet, and a panic in here unwinds with
+    // `CACHED_MODEL` held, leaving the app unable to transcribe until restart.
+    // `set_vad_model_path(None)` also clears the flag, so "no VAD" is "call nothing".
+    let vad_path_str = decode
+        .vad_model
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string());
+    if let Some(vad_path) = vad_path_str.as_deref() {
+        params.set_vad_model_path(Some(vad_path));
+        params.set_vad_params(vad_params());
+        params.enable_vad(true);
+    }
+
+    if let Some(prompt) = decode.prompt.as_deref() {
+        params.set_initial_prompt(prompt);
+    }
+
     // Shared state captured by the callbacks (must be 'static + Send + Sync).
     // Timestamps are kept, not just the text: they are what the sidecar, the
     // subtitle exports and the speaker merge are all built from.
@@ -787,10 +1010,20 @@ fn transcribe_pass(
         let segments_for_cb = segments_buf.clone();
         let index_for_cb = segment_index.clone();
         let speaker_for_cb = sel.speaker();
+        let prompt_for_cb = decode.prompt.clone();
         params.set_segment_callback_safe(move |seg: whisper_rs::SegmentCallbackData| {
             let text = seg.text.trim().to_string();
             if text.is_empty() {
                 return;
+            }
+            // Prompt echo (plan 15 §3.5), dropped before it is ever emitted so the
+            // UI never flashes it. Gated on "nothing accepted yet" rather than on a
+            // segment number, which is also what keeps the index contiguous when it
+            // does fire.
+            if let Some(prompt) = prompt_for_cb.as_deref() {
+                if index_for_cb.load(Ordering::Relaxed) == 0 && is_prompt_echo(&text, prompt) {
+                    return;
+                }
             }
             let idx = index_for_cb.fetch_add(1, Ordering::Relaxed);
             let event = TranscriptSegment {
@@ -993,6 +1226,19 @@ pub fn transcribe(
     };
     let pass_total = passes.len();
 
+    // Resolved once, before any pass: `ensure_vad_model` can hit the network, and
+    // a stereo transcription runs two passes (plan 15 §3.2).
+    let settings = config::get().whisper;
+    let decode = DecodeSettings {
+        vad_model: if settings.vad {
+            ensure_vad_model(app)
+        } else {
+            None
+        },
+        prompt: build_prompt(language, &settings.prompt_terms),
+    };
+    let decode_info = decode.info();
+
     let mut per_pass: Vec<Vec<TranscriptSegment>> = Vec::with_capacity(pass_total);
     let mut detected_lang = String::new();
     let mut audio_seconds = 0.0_f64;
@@ -1006,7 +1252,7 @@ pub fn transcribe(
         if transcribe_cancelled() {
             return Err(CANCELLED.to_string());
         }
-        let out = transcribe_pass(app, path, model_id, language, sel, i + 1, pass_total)?;
+        let out = transcribe_pass(app, path, model_id, language, sel, i + 1, pass_total, &decode)?;
         // The mic pass usually carries the clearer language signal; keep the first
         // non-empty detection rather than letting a silent channel blank it.
         if detected_lang.is_empty() {
@@ -1074,6 +1320,9 @@ pub fn transcribe(
         // sidecar-writer that might overwrite instead of merge).
         source: existing.as_ref().and_then(|d| d.source.clone()),
         import: existing.as_ref().and_then(|d| d.import.clone()),
+        // Describes *this* pass, so unlike marks/summary it is overwritten rather
+        // than carried over: that is the whole point of recording it.
+        decode: Some(decode_info),
     };
 
     // A failed sidecar write must not lose the transcript the user just waited for:
@@ -1187,6 +1436,8 @@ pub fn delete_transcript(audio_path: &PathBuf) -> Result<(), String> {
         summary: None,
         model: String::new(),
         language: String::new(),
+        // Describes a transcription that no longer exists.
+        decode: None,
         ..existing
     };
     write_doc(&siblings, &stripped)
@@ -1277,6 +1528,7 @@ mod tests {
             summary: Some(serde_json::json!({ "narrative": "x" })),
             source: None,
             import: None,
+            decode: None,
         };
         write_doc(&RecordingPaths::for_audio(&wav), &doc).expect("seed");
 
@@ -1314,6 +1566,7 @@ mod tests {
             summary: None,
             source: None,
             import: None,
+            decode: None,
         };
         write_doc(&RecordingPaths::for_audio(&wav), &doc).expect("seed");
 
@@ -1520,6 +1773,7 @@ mod tests {
             summary: Some(serde_json::json!({ "narrative": "resumen" })),
             source: None,
             import: None,
+            decode: None,
         };
         write_doc(&paths, &original).expect("write");
 
@@ -1579,6 +1833,7 @@ mod tests {
             summary: None,
             source: Some(SOURCE_IMPORTED.to_string()),
             import: Some(info),
+            decode: None,
         };
         write_doc(&paths, &imported).expect("seed sidecar");
 
@@ -1850,5 +2105,119 @@ mod tests {
         .expect("seed");
 
         assert!(transcript_doc(&wav_path).is_none());
+    }
+
+    // --- Plan 15: VAD and initial prompt ---
+
+    /// The VAD model is a `.bin` in the models dir that no preset claims, which is
+    /// exactly `scan_imported`'s definition of a model the user imported. Without
+    /// the exclusion it would show up as selectable and could be set as the active
+    /// transcription model.
+    #[test]
+    fn the_vad_model_is_not_listed_as_an_imported_model() {
+        let dir = temp_dir("vad-not-a-model");
+        fs::write(dir.join(VAD_MODEL_FILE), b"silero").expect("vad");
+        fs::write(dir.join("ggml-mine.bin"), b"real import").expect("import");
+
+        let found = scan_imported(&dir);
+
+        assert_eq!(found.len(), 1, "the VAD model leaked into the model list");
+        assert_eq!(found[0].file, "ggml-mine.bin");
+
+        let statuses = statuses_in(&dir);
+        assert!(
+            statuses.iter().all(|s| s.file != VAD_MODEL_FILE),
+            "the VAD model is selectable in Setup"
+        );
+    }
+
+    /// `auto` gets no register sentence: a prompt in the wrong language biases the
+    /// very detection the user asked for (plan 15 §3.5). The glossary still applies,
+    /// because a list of names asserts spelling, not a language.
+    #[test]
+    fn the_prompt_follows_the_language() {
+        assert!(build_prompt("es", "").expect("es prompt").contains("Puntuación"));
+        assert!(build_prompt("en", "").expect("en prompt").contains("punctuation"));
+        assert_eq!(build_prompt("auto", ""), None);
+        assert_eq!(build_prompt("", ""), None);
+
+        let with_terms = build_prompt("es", "Seedtag, Turnilo").expect("prompt");
+        assert!(with_terms.contains("Puntuación"));
+        assert!(with_terms.ends_with("Seedtag, Turnilo"));
+
+        // Unknown language, glossary only.
+        assert_eq!(
+            build_prompt("auto", "  Seedtag  "),
+            Some("Seedtag".to_string())
+        );
+    }
+
+    #[test]
+    fn prompt_echo_is_detected_only_when_the_segment_is_mostly_the_prompt() {
+        let prompt = "Transcripción de una reunión de trabajo. Puntuación y mayúsculas correctas.";
+
+        assert!(is_prompt_echo(prompt, prompt), "verbatim echo not caught");
+        assert!(
+            is_prompt_echo("transcripción de una reunión de trabajo", prompt),
+            "a partial verbatim echo not caught"
+        );
+        assert!(
+            !is_prompt_echo(
+                "Buenos días, vamos a empezar la reunión de trabajo de hoy con los números",
+                prompt
+            ),
+            "real speech sharing words with the prompt was swallowed"
+        );
+        assert!(!is_prompt_echo("", prompt));
+        assert!(!is_prompt_echo("hola", ""));
+    }
+
+    /// A sidecar written before plan 15 has no `decode` key, and must keep loading.
+    /// The other direction matters too: `decode: None` must not add a null field, so
+    /// those sidecars round-trip unchanged.
+    #[test]
+    fn the_decode_field_is_optional_in_both_directions() {
+        let dir = temp_dir("decode-optional");
+        let wav = dir.join("rec.wav");
+        fs::write(
+            dir.join("rec.json"),
+            r#"{"version":1,"audio":"rec.wav","created_at":"","duration_ms":0,
+                "model":"small","language":"es","channels":{"mic":true,"system":true},
+                "segments":[]}"#,
+        )
+        .expect("seed");
+
+        let doc = transcript_doc(&wav).expect("a pre-plan-15 sidecar must still load");
+        assert_eq!(doc.decode, None);
+
+        let raw = serde_json::to_string(&doc).expect("serialize");
+        assert!(
+            !raw.contains("decode"),
+            "an absent decode block was serialized anyway: {raw}"
+        );
+
+        let with_decode = TranscriptDoc {
+            decode: Some(DecodeInfo { vad: true, prompt: false }),
+            ..doc
+        };
+        let raw = serde_json::to_string(&with_decode).expect("serialize");
+        let back: TranscriptDoc = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(
+            back.decode,
+            Some(DecodeInfo { vad: true, prompt: false })
+        );
+    }
+
+    /// Deviating from whisper.cpp's defaults is the point (plan 15 §3.4); this pins
+    /// the three that were changed so a crate bump moving the defaults is visible.
+    #[test]
+    fn vad_params_are_tuned_for_meetings() {
+        let params = vad_params();
+        let raw = format!("{params:?}");
+        assert!(raw.contains("min_silence_duration_ms: 300"), "{raw}");
+        assert!(raw.contains("speech_pad_ms: 200"), "{raw}");
+        assert!(raw.contains("max_speech_duration_s: 20.0"), "{raw}");
+        // Left alone on purpose: raising it eats quiet speech.
+        assert!(raw.contains("threshold: 0.5"), "{raw}");
     }
 }

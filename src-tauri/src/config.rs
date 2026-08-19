@@ -19,10 +19,33 @@ const CONFIG_VERSION: u32 = 1;
 const DEFAULT_MODEL: &str = "small";
 const DEFAULT_LANGUAGE: &str = "es";
 
+/// Voice activity detection (plan 15). Default on: silence is what Whisper
+/// hallucinates over, and a meeting is mostly silence.
+const DEFAULT_VAD: bool = true;
+
+/// The prompt competes with real context and whisper.cpp truncates it at 224
+/// tokens anyway, so the glossary is capped well below that.
+pub const MAX_PROMPT_TERMS: usize = 200;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WhisperSettings {
     pub model: String,
     pub language: String,
+    /// `#[serde(default)]` on every field added after v0.2.0 is **load-bearing**:
+    /// `AppConfig`'s section-level default only covers a missing `whisper` key, so
+    /// an existing config.json — which has exactly `model` and `language` — would
+    /// otherwise fail to parse and be quarantined, losing every setting the user
+    /// has (plan 15 §6).
+    #[serde(default = "default_vad")]
+    pub vad: bool,
+    /// Proper nouns, acronyms and jargon, fed to the decoder as part of the
+    /// initial prompt.
+    #[serde(default)]
+    pub prompt_terms: String,
+}
+
+fn default_vad() -> bool {
+    DEFAULT_VAD
 }
 
 impl Default for WhisperSettings {
@@ -30,8 +53,19 @@ impl Default for WhisperSettings {
         Self {
             model: DEFAULT_MODEL.to_string(),
             language: DEFAULT_LANGUAGE.to_string(),
+            vad: DEFAULT_VAD,
+            prompt_terms: String::new(),
         }
     }
+}
+
+pub fn validate_prompt_terms(terms: &str) -> Result<(), String> {
+    if terms.chars().count() > MAX_PROMPT_TERMS {
+        return Err(format!(
+            "Glossary must be {MAX_PROMPT_TERMS} characters or fewer"
+        ));
+    }
+    Ok(())
 }
 
 // Cmd+Alt+letter, chosen (plan 07 §3.5) to minimize collision with macOS system
@@ -646,12 +680,65 @@ mod tests {
         config.whisper = WhisperSettings {
             model: "medium".to_string(),
             language: "en".to_string(),
+            vad: false,
+            prompt_terms: "Seedtag, Turnilo".to_string(),
         };
         write_path(&config, &path).expect("write");
 
         let reloaded = load_path(&path);
         assert_eq!(reloaded.whisper.model, "medium");
         assert_eq!(reloaded.whisper.language, "en");
+        assert!(!reloaded.whisper.vad);
+        assert_eq!(reloaded.whisper.prompt_terms, "Seedtag, Turnilo");
+    }
+
+    /// The regression plan 15 §6 exists to prevent: a config.json written by
+    /// v0.2.0 has a `whisper` section with exactly two keys. Adding fields without
+    /// a serde default would make this fail to parse, quarantine the file, and take
+    /// every other setting with it.
+    #[test]
+    fn a_pre_plan_15_whisper_section_still_loads() {
+        let path = temp_dir("old-whisper").join("config.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"whisper":{"model":"medium","language":"en"}}"#,
+        )
+        .expect("seed");
+
+        let loaded = load_path(&path);
+
+        assert_eq!(loaded.whisper.model, "medium", "model was lost");
+        assert_eq!(loaded.whisper.language, "en", "language was lost");
+        assert!(loaded.whisper.vad, "vad should fall back to its default");
+        assert!(loaded.whisper.prompt_terms.is_empty());
+        assert!(
+            !path.with_extension("json.corrupt").exists(),
+            "the config was quarantined instead of migrated"
+        );
+    }
+
+    /// The second half of the same trap: saving the model must not reset the
+    /// fields the other command owns.
+    #[test]
+    fn saving_the_model_keeps_the_decode_settings() {
+        let mut config = AppConfig::default();
+        config.whisper.vad = false;
+        config.whisper.prompt_terms = "Rekk".to_string();
+
+        // Mirrors what `set_whisper_settings` does to the in-memory config.
+        config.whisper.model = "tiny".to_string();
+        config.whisper.language = "es".to_string();
+
+        assert!(!config.whisper.vad, "the VAD toggle was reset");
+        assert_eq!(config.whisper.prompt_terms, "Rekk", "the glossary was wiped");
+    }
+
+    #[test]
+    fn a_glossary_over_the_cap_is_rejected() {
+        assert!(validate_prompt_terms(&"a".repeat(MAX_PROMPT_TERMS)).is_ok());
+        assert!(validate_prompt_terms(&"a".repeat(MAX_PROMPT_TERMS + 1)).is_err());
+        // Counted in characters, not bytes: accented terms are the normal case here.
+        assert!(validate_prompt_terms(&"á".repeat(MAX_PROMPT_TERMS)).is_ok());
     }
 
     /// The invariant plans 06/07 depend on: saving one section must not drop the
@@ -1033,7 +1120,24 @@ pub fn set_whisper_settings(model: String, language: String) -> Result<(), Strin
         return Err("Language cannot be empty".to_string());
     }
     update(|config| {
-        config.whisper = WhisperSettings { model, language };
+        // Field-by-field, **not** `config.whisper = WhisperSettings { .. }`. A struct
+        // literal with `..Default::default()` would silently wipe the VAD toggle and
+        // the glossary every time the model or language is saved (plan 15 §6).
+        config.whisper.model = model;
+        config.whisper.language = language;
+    })
+}
+
+/// Persists the decode settings. Separate command rather than more parameters on
+/// `set_whisper_settings`, whose two positional arguments the frontend already
+/// calls.
+#[tauri::command]
+pub fn set_whisper_decode_settings(vad: bool, prompt_terms: String) -> Result<(), String> {
+    let prompt_terms = prompt_terms.trim().to_string();
+    validate_prompt_terms(&prompt_terms)?;
+    update(|config| {
+        config.whisper.vad = vad;
+        config.whisper.prompt_terms = prompt_terms;
     })
 }
 

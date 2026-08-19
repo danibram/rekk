@@ -310,9 +310,12 @@ type SummaryErrorEvent = { path: string; message: string };
 
 type TranscriptTab = "text" | "summary";
 
+/** Mirrors `config::MAX_PROMPT_TERMS`; the backend validates, this only warns early. */
+const MAX_PROMPT_TERMS = 200;
+
 type AppConfig = {
   version: number;
-  whisper: { model: string; language: string };
+  whisper: { model: string; language: string; vad: boolean; prompt_terms: string };
   hotkeys: HotkeysConfig;
   webhook: WebhookConfig;
   summary: SummaryProviderConfig;
@@ -546,6 +549,14 @@ function App() {
   // model can take (§3.4's whole reason for choosing streaming over a
   // single blocking call).
   const [summaryStreamText, setSummaryStreamText] = useState("");
+
+  // Decode settings (plan 15). `vadEnabled` mirrors the saved value; the glossary
+  // gets a draft so the field can be typed in before it is committed, same as the
+  // webhook/summary text fields.
+  const [vadEnabled, setVadEnabled] = useState(true);
+  const [promptTerms, setPromptTerms] = useState("");
+  const [promptTermsDraft, setPromptTermsDraft] = useState("");
+  const [decodeSaving, setDecodeSaving] = useState(false);
 
   const tf = useMemo(() => formatTime(elapsedMs), [elapsedMs]);
   const stateClass =
@@ -788,6 +799,14 @@ function App() {
   useEffect(() => {
     const dispose = listen<DownloadProgress>("model-download-progress", (event) => {
       setDownloadProgress(event.payload);
+      // The VAD model (plan 15) is fetched by the transcription itself, so nothing
+      // wraps it the way `startModelDownload` wraps a model download and clears the
+      // progress afterwards. Clear it here once it is done, or its 100% bar would
+      // sit in Setup until the next download.
+      const { model, downloaded, total } = event.payload;
+      if (model === "vad" && total > 0 && downloaded >= total) {
+        window.setTimeout(() => setDownloadProgress(null), 600);
+      }
     });
     return () => {
       dispose.then((fn) => fn());
@@ -1067,6 +1086,11 @@ function App() {
       // A language written by another build could be anything; ignore what this
       // UI cannot represent rather than putting the selector in a dead state.
       if (saved === "auto" || saved === "es" || saved === "en") setLang(saved);
+      // `?? true` rather than `?? false`: a config written by a build without the
+      // field means "never chosen", and the default is on.
+      setVadEnabled(cfg.whisper?.vad ?? true);
+      setPromptTerms(cfg.whisper?.prompt_terms ?? "");
+      setPromptTermsDraft(cfg.whisper?.prompt_terms ?? "");
       if (cfg.hotkeys) setHotkeys(cfg.hotkeys);
       if (cfg.webhook) {
         setWebhookConfig(cfg.webhook);
@@ -1373,6 +1397,31 @@ function App() {
     void invoke("set_whisper_settings", { model, language }).catch((err) => {
       pushToast(`could not save preferences: ${err}`, "error");
     });
+  }
+
+  /**
+   * Persists the decode settings (plan 15). Separate command from
+   * `set_whisper_settings` on purpose: that one takes model and language
+   * positionally and is already wired to the model rows above.
+   */
+  async function saveDecodeSettings(nextVad: boolean, nextTerms: string) {
+    setDecodeSaving(true);
+    try {
+      await invoke("set_whisper_decode_settings", {
+        vad: nextVad,
+        promptTerms: nextTerms,
+      });
+      setVadEnabled(nextVad);
+      setPromptTerms(nextTerms);
+      setPromptTermsDraft(nextTerms);
+    } catch (err) {
+      // Put the fields back to what is actually on disk, so what is on screen is
+      // never a setting the backend rejected.
+      setPromptTermsDraft(promptTerms);
+      pushToast(`could not save decode settings: ${err}`, "error");
+    } finally {
+      setDecodeSaving(false);
+    }
   }
 
   async function startModelDownload(modelId: string) {
@@ -1685,7 +1734,6 @@ function App() {
       setError(String(err));
     }
   }
-
   function pickLang(next: Lang, autoRerun = false) {
     setLang(next);
     persistWhisperSettings(activeModel, next);
@@ -2493,6 +2541,84 @@ function App() {
                       a GGML whisper model from disk — quantized, fine-tuned or *.en
                     </span>
                   </div>
+                  {/* The VAD model downloads itself on first use, so it gets no row
+                      of its own in the list above — only this progress line while it
+                      happens (plan 15 §3.1/§3.2). */}
+                  {downloadProgress?.model === "vad" && downloadProgress.total > 0 && (
+                    <div className="setup-row">
+                      <span className="setup-key">VAD model</span>
+                      <div className="model-progress">
+                        <div
+                          className="model-progress-bar"
+                          style={{
+                            width: `${Math.floor((downloadProgress.downloaded / downloadProgress.total) * 100)}%`,
+                          }}
+                        />
+                        <span className="model-progress-text">
+                          {Math.floor(
+                            (downloadProgress.downloaded / downloadProgress.total) * 100,
+                          )}
+                          %
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="setup-section">
+                  <span className="setup-section-title">DECODING</span>
+                  <div className="setup-row">
+                    <span className="setup-key">skip silence (VAD)</span>
+                    <button
+                      type="button"
+                      className={`setup-toggle safe${vadEnabled ? " on" : ""}`}
+                      onClick={() => void saveDecodeSettings(!vadEnabled, promptTerms)}
+                      disabled={decodeSaving}
+                      title={
+                        vadEnabled
+                          ? "disable — every second of silence goes through the decoder again"
+                          : "enable — skip silent stretches instead of decoding them"
+                      }
+                    >
+                      {vadEnabled ? "● on" : "○ off"}
+                    </button>
+                  </div>
+                  <p className="setup-hint block">
+                    Silence is what Whisper invents text over, and a meeting is mostly
+                    silence. Downloads an 865 KB model the first time it runs; if that
+                    fails, transcription simply carries on without it. Turn it off if
+                    quiet speech is getting clipped.
+                  </p>
+                  <div className="setup-row">
+                    <span className="setup-key">glossary</span>
+                    <input
+                      className="setup-input"
+                      type="text"
+                      value={promptTermsDraft}
+                      maxLength={MAX_PROMPT_TERMS}
+                      placeholder="names, acronyms, jargon…"
+                      onChange={(e) => setPromptTermsDraft(e.target.value)}
+                      onBlur={() => {
+                        if (promptTermsDraft.trim() === promptTerms) return;
+                        void saveDecodeSettings(vadEnabled, promptTermsDraft);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") e.currentTarget.blur();
+                        if (e.key === "Escape") setPromptTermsDraft(promptTerms);
+                      }}
+                      disabled={decodeSaving}
+                      title="fed to the decoder so it spells these right"
+                    />
+                    <span className="setup-hint">
+                      {promptTermsDraft.length}/{MAX_PROMPT_TERMS}
+                    </span>
+                  </div>
+                  <p className="setup-hint block">
+                    Proper nouns the model keeps getting wrong. Applies to the next
+                    transcription, so use REDO on an existing one. With language set to{" "}
+                    <b>auto</b> only the glossary is used — a prompt written in the wrong
+                    language would bias the detection itself.
+                  </p>
                 </div>
 
                 <div className="setup-section">

@@ -412,6 +412,7 @@ mod tests {
             summary: None,
             source: None,
             import: None,
+            decode: None,
         }
     }
 
