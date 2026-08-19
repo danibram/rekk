@@ -33,6 +33,7 @@ mod config;
 mod dsp;
 mod encode;
 mod paths;
+mod search;
 mod screenshot;
 mod summarize;
 mod webhook;
@@ -2436,37 +2437,34 @@ mod storage_rate_tests {
         assert!(db > -15.0 && db < -6.0, "landed at {db} dBFS");
     }
 
-    fn entry(path: &str) -> RecordingEntry {
-        RecordingEntry {
-            path: path.to_string(),
-            name: path.rsplit('/').next().unwrap_or(path).to_string(),
-            duration_ms: 0,
-            size_bytes: 0,
-            modified_secs: 0,
-            has_transcript: false,
-            has_sidecar: false,
-            model: None,
-            language: None,
-            is_imported: false,
-            original_name: None,
-        }
-    }
-
     /// Conversion unlinks the WAV only after the FLAC is renamed into place. A
     /// crash between those two steps leaves both files for one recording, which
     /// must still list as one row — they share a single set of sidecars, so two
     /// rows would mean deleting either one orphans the other.
     #[test]
     fn a_half_finished_conversion_lists_once_not_twice() {
-        let mut entries = vec![
-            entry("/Music/Rek/rek-1.wav"),
-            entry("/Music/Rek/rek-1.flac"),
-            entry("/Music/Rek/rek-2.wav"),
+        let mut paths = vec![
+            PathBuf::from("/Music/Rek/rek-1.wav"),
+            PathBuf::from("/Music/Rek/rek-1.flac"),
+            PathBuf::from("/Music/Rek/rek-2.wav"),
+            // A folder recording sharing a stem with a flat one must survive: the
+            // dedupe key is container + stem, not the stem alone.
+            PathBuf::from("/Music/Rek/rek-1/rek-1.wav"),
         ];
-        dedupe_converted(&mut entries);
+        dedupe_converted(&mut paths);
 
-        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(paths, vec!["/Music/Rek/rek-1.flac", "/Music/Rek/rek-2.wav"]);
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/Music/Rek/rek-1.flac",
+                "/Music/Rek/rek-2.wav",
+                "/Music/Rek/rek-1/rek-1.wav",
+            ]
+        );
     }
 
     use super::*;
@@ -2548,7 +2546,7 @@ where
     levels_f32(&mixed)
 }
 
-fn recording_dir() -> Result<PathBuf, String> {
+pub(crate) fn recording_dir() -> Result<PathBuf, String> {
     let base = dirs::audio_dir()
         .or_else(dirs::document_dir)
         .ok_or_else(|| "Could not find an audio/documents directory".to_string())?;
@@ -2682,9 +2680,14 @@ fn list_recordings() -> Result<Vec<RecordingEntry>, String> {
     scan_recordings(&recording_dir()?)
 }
 
-/// Split from the command so it can be exercised against a temp directory.
-fn scan_recordings(dir: &Path) -> Result<Vec<RecordingEntry>, String> {
-    let mut out: Vec<RecordingEntry> = Vec::new();
+/// Every audio file under `dir` that is a recording, deduplicated.
+///
+/// Path-level and shared with `search.rs` (plan 17 §4), which walks the same
+/// library but has no use for a `RecordingEntry` — and building one parses that
+/// recording's sidecar. Deduplicating here rather than after means the rows that
+/// get dropped never cost a parse at all.
+pub(crate) fn recording_audio_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out: Vec<PathBuf> = Vec::new();
     let entries = fs::read_dir(dir).map_err(|err| format!("Could not read recordings dir: {err}"))?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -2695,26 +2698,32 @@ fn scan_recordings(dir: &Path) -> Result<Vec<RecordingEntry>, String> {
             .and_then(|e| e.to_str())
             .is_some_and(encode::is_audio_extension);
         if is_audio {
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            out.push(recording_entry_from_meta(path, meta));
+            if entry.metadata().is_err() {
+                continue;
+            }
+            out.push(path);
             continue;
         }
         // A subdirectory is a recording only if it holds audio named after
         // itself; anything else in here is the user's own and is ignored in
         // silence (plan 12 §3.6).
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            for audio in paths::folder_audio(&path) {
-                let Ok(meta) = fs::metadata(&audio) else {
-                    continue;
-                };
-                out.push(recording_entry_from_meta(audio, meta));
-            }
+            out.extend(paths::folder_audio(&path));
         }
     }
     dedupe_converted(&mut out);
+    Ok(out)
+}
+
+/// Split from the command so it can be exercised against a temp directory.
+fn scan_recordings(dir: &Path) -> Result<Vec<RecordingEntry>, String> {
+    let mut out: Vec<RecordingEntry> = recording_audio_paths(dir)?
+        .into_iter()
+        .filter_map(|path| {
+            let meta = fs::metadata(&path).ok()?;
+            Some(recording_entry_from_meta(path, meta))
+        })
+        .collect();
     out.sort_by(|a, b| b.modified_secs.cmp(&a.modified_secs));
     Ok(out)
 }
@@ -2728,25 +2737,21 @@ fn scan_recordings(dir: &Path) -> Result<Vec<RecordingEntry>, String> {
 /// Keyed on `RecordingPaths::key` — container plus stem — rather than on the
 /// stem alone, so a flat `x.flac` never swallows a folder recording that happens
 /// to be called `x` too.
-fn dedupe_converted(entries: &mut Vec<RecordingEntry>) {
-    let converted: std::collections::HashSet<PathBuf> = entries
+fn dedupe_converted(paths: &mut Vec<PathBuf>) {
+    let has_ext = |path: &Path, want: &str| {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(want))
+    };
+
+    let converted: std::collections::HashSet<PathBuf> = paths
         .iter()
-        .filter(|e| {
-            PathBuf::from(&e.path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
-        })
-        .map(|e| RecordingPaths::for_audio(&PathBuf::from(&e.path)).key())
+        .filter(|path| has_ext(path, "flac"))
+        .map(|path| RecordingPaths::for_audio(path).key())
         .collect();
 
-    entries.retain(|e| {
-        let path = PathBuf::from(&e.path);
-        let is_wav = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"));
-        !is_wav || !converted.contains(&RecordingPaths::for_audio(&path).key())
+    paths.retain(|path| {
+        !has_ext(path, "wav") || !converted.contains(&RecordingPaths::for_audio(path).key())
     });
 }
 
@@ -3595,6 +3600,7 @@ pub fn run() {
             config::get_config,
             config::set_whisper_settings,
             config::set_whisper_decode_settings,
+            search::search_recordings,
             webhook::get_webhook_config,
             webhook::save_webhook_config,
             webhook::test_webhook,

@@ -898,6 +898,103 @@ button,
   border-radius: 3px;
 }
 
+/* Library search (plan 17 §3.6). Sits where the column header would be — the two
+   never show at once, so the list keeps the same top edge either way. */
+.files-search {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-bottom: 1px dashed var(--lcd-dimmer);
+}
+
+.files-search-icon {
+  flex: 0 0 auto;
+  color: var(--lcd-dim);
+  font-size: 12px;
+}
+
+.files-search-input {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: var(--lcd-fg-bright);
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+
+.files-search-input:focus {
+  outline: none;
+}
+
+.files-search-input::placeholder {
+  color: var(--lcd-dimmer);
+}
+
+.files-search-clear {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--lcd-dim);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.files-search-clear:hover {
+  color: var(--lcd-fg-bright);
+}
+
+/* A hit is the ordinary file row plus its snippets, grouped so the separator
+   falls between recordings rather than between a row and its own excerpts. */
+.hit {
+  border-bottom: 1px solid color-mix(in oklch, var(--lcd-bg), white 3%);
+}
+
+.hit .file-row {
+  border-bottom: none;
+}
+
+.hit-snippet {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  padding: 2px 10px 4px 24px;
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.hit-snippet.seekable {
+  cursor: pointer;
+}
+
+.hit-snippet.seekable:hover {
+  background: rgba(125, 255, 154, 0.06);
+}
+
+.hit-snippet .ts {
+  flex: 0 0 auto;
+  color: var(--lcd-dimmer);
+  font-variant-numeric: tabular-nums;
+}
+
+.hit-snippet .text {
+  color: var(--lcd-fg);
+}
+
+.hit-snippet .text.dim {
+  color: var(--lcd-dimmer);
+  font-style: italic;
+}
+
 .files-head {
   display: grid;
   flex: none;

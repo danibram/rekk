@@ -310,8 +310,21 @@ type SummaryErrorEvent = { path: string; message: string };
 
 type TranscriptTab = "text" | "summary";
 
+/** Where in a recording a search term was found (plan 17 §3.5). */
+type Snippet = { at_ms: number | null; text: string };
+type SearchHit = {
+  path: string;
+  name: string;
+  modified_secs: number;
+  duration_ms: number;
+  snippets: Snippet[];
+  matched_in: string[];
+};
+
 /** Mirrors `config::MAX_PROMPT_TERMS`; the backend validates, this only warns early. */
 const MAX_PROMPT_TERMS = 200;
+/** Long enough that typing does not fire a pass per keystroke (plan 17 §3.3). */
+const SEARCH_DEBOUNCE_MS = 200;
 
 type AppConfig = {
   version: number;
@@ -557,6 +570,15 @@ function App() {
   const [promptTerms, setPromptTerms] = useState("");
   const [promptTermsDraft, setPromptTermsDraft] = useState("");
   const [decodeSaving, setDecodeSaving] = useState(false);
+
+  // Library search (plan 17). `query` is what is typed; the backend is only asked
+  // once the debounce below fires.
+  const [query, setQuery] = useState("");
+  const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
+  const [searching, setSearching] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  /** Segment to scroll to once the transcript view has rendered, from a snippet click. */
+  const pendingSeekRef = useRef<number | null>(null);
 
   const tf = useMemo(() => formatTime(elapsedMs), [elapsedMs]);
   const stateClass =
@@ -991,9 +1013,34 @@ function App() {
   }, [drawer]);
 
   useEffect(() => {
+    // A pending seek from a search hit owns the scroll position for this render
+    // (plan 17 §3.7); jumping to the bottom first would make it flicker.
+    if (pendingSeekRef.current !== null) return;
     const el = transcriptBodyRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [segments.length, drawer]);
+
+  /**
+   * Scrolls to the moment a search snippet pointed at, once the segment rows for
+   * the recording just opened actually exist.
+   */
+  useEffect(() => {
+    const target = pendingSeekRef.current;
+    if (target === null || segments.length === 0) return;
+    pendingSeekRef.current = null;
+    const body = transcriptBodyRef.current;
+    if (!body) return;
+    const rows = Array.from(body.querySelectorAll<HTMLElement>("[data-at-ms]"));
+    // Nearest row at or before the moment: the snippet's timestamp is a segment
+    // start, but nothing guarantees the sidecar has not been rewritten since the
+    // search ran.
+    let best: HTMLElement | null = null;
+    for (const row of rows) {
+      if (Number(row.dataset.atMs) <= target) best = row;
+      else break;
+    }
+    (best ?? rows[0])?.scrollIntoView({ block: "center" });
+  }, [segments]);
 
   async function refreshFiles() {
     try {
@@ -1003,6 +1050,62 @@ function App() {
       setError(String(err));
     }
   }
+
+  /**
+   * Library search (plan 17). Debounced because there is no index: each pass reads
+   * the transcript of every recording, so one pass per keystroke is exactly what
+   * §3.3 set out to avoid.
+   */
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setSearchHits([]);
+      setSearching(false);
+      return;
+    }
+    setSearching(true);
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      invoke<SearchHit[]>("search_recordings", { query: trimmed })
+        .then((hits) => {
+          // A slower earlier pass must not overwrite a newer one's results.
+          if (!cancelled) setSearchHits(hits);
+        })
+        .catch((err) => {
+          if (!cancelled) pushToast(`search failed: ${err}`, "error");
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query]);
+
+  // Leaving the files drawer clears the query: coming back to a filtered list you
+  // did not type into reads as recordings having gone missing.
+  useEffect(() => {
+    if (drawer !== "files") setQuery("");
+  }, [drawer]);
+
+  /**
+   * `Cmd+F` focuses the search field. A **window** shortcut, not a global one: the
+   * global-shortcut plugin (plan 07) would take `Cmd+F` away from every other app
+   * on the machine, which is wildly out of proportion for this.
+   */
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.metaKey && event.key.toLowerCase() === "f")) return;
+      if (drawer !== "files") return;
+      event.preventDefault();
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawer]);
 
   // Import (plan 08). One path imports at a time — sequential rather than
   // Promise.all, so two large drops don't fight over CPU/GPU for the whisper
@@ -1734,6 +1837,32 @@ function App() {
       setError(String(err));
     }
   }
+
+  /**
+   * Opens the recording a search hit points at and scrolls to the moment the term
+   * was said (plan 17 §3.7). The seek is deferred to an effect rather than done
+   * here: the segment rows do not exist until `openFile`'s state lands.
+   */
+  async function openHit(hit: SearchHit, snippet?: Snippet) {
+    const entry = files.find((f) => f.path === hit.path);
+    pendingSeekRef.current = snippet?.at_ms ?? null;
+    if (entry) {
+      await openFile(entry);
+      return;
+    }
+    // The listing is refreshed on mount and after every recording, but a hit can
+    // still name a file the current `files` array predates. One fetch feeds both
+    // the state and the lookup.
+    try {
+      const fresh = await invoke<RecordingEntry[]>("list_recordings");
+      setFiles(fresh);
+      const found = fresh.find((f) => f.path === hit.path);
+      if (found) await openFile(found);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
   function pickLang(next: Lang, autoRerun = false) {
     setLang(next);
     persistWhisperSettings(activeModel, next);
@@ -2282,12 +2411,91 @@ function App() {
 
             {drawer === "files" && (
               <>
-                <div className="files-head">
-                  <span>date</span>
-                  <span>file</span>
-                  <span style={{ textAlign: "right" }}>dur</span>
-                  <span />
+                {/* The search field replaces the column header rather than sitting
+                    above it: 472 px does not fit both, and column names say nothing
+                    while you are reading snippets (plan 17 §3.6). */}
+                <div className="files-search">
+                  <span className="files-search-icon" aria-hidden="true">
+                    ⌕
+                  </span>
+                  <input
+                    ref={searchInputRef}
+                    className="files-search-input"
+                    type="text"
+                    value={query}
+                    placeholder="search transcripts, marks, names…"
+                    onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") setQuery("");
+                    }}
+                    title="every word must appear · accents are ignored · ⌘F to focus"
+                  />
+                  {query && (
+                    <button
+                      type="button"
+                      className="files-search-clear"
+                      onClick={() => setQuery("")}
+                      title="clear the search"
+                    >
+                      ×
+                    </button>
+                  )}
                 </div>
+                {!query.trim() && (
+                  <div className="files-head">
+                    <span>date</span>
+                    <span>file</span>
+                    <span style={{ textAlign: "right" }}>dur</span>
+                    <span />
+                  </div>
+                )}
+                {query.trim() ? (
+                  <div className="files-list">
+                    {searching && searchHits.length === 0 && (
+                      <div className="files-empty">searching…</div>
+                    )}
+                    {!searching && searchHits.length === 0 && (
+                      <div className="files-empty">nothing matched “{query.trim()}”</div>
+                    )}
+                    {searchHits.map((hit) => (
+                      <div key={hit.path} className="hit">
+                        <div className="file-row" onClick={() => void openHit(hit)}>
+                          <span className="date">{formatDate(hit.modified_secs)}</span>
+                          <span className="name">{hit.name}</span>
+                          <span className="dur">{formatDurMs(hit.duration_ms)}</span>
+                          <span className="go">↗</span>
+                        </div>
+                        {hit.snippets.map((snippet, i) => (
+                          <div
+                            key={`${hit.path}-${i}`}
+                            className={`hit-snippet${snippet.at_ms === null ? "" : " seekable"}`}
+                            onClick={() => void openHit(hit, snippet)}
+                            title={
+                              snippet.at_ms === null
+                                ? "open this recording"
+                                : "jump to this moment"
+                            }
+                          >
+                            {snippet.at_ms !== null && (
+                              <span className="ts">{fmtSecs(snippet.at_ms / 1000)}</span>
+                            )}
+                            <span className="text">{snippet.text}</span>
+                          </div>
+                        ))}
+                        {/* A recording can match on a field that has no snippet —
+                            the file name, a mark label, the summary. Saying where
+                            beats showing a row with no visible reason to be there. */}
+                        {hit.snippets.length === 0 && (
+                          <div className="hit-snippet">
+                            <span className="text dim">
+                              matched in {hit.matched_in.join(", ")}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
                 <div className="files-list">
                   {recState === "rec" && (
                     <div
@@ -2354,6 +2562,7 @@ function App() {
                     </div>
                   ))}
                 </div>
+                )}
               </>
             )}
 
@@ -3141,6 +3350,7 @@ function App() {
                         <Fragment key={`${seg.speaker ?? "x"}-${seg.start}-${seg.index}`}>
                           <div
                             className={`t-line${seg.speaker ? ` speaker-${seg.speaker}` : ""}`}
+                            data-at-ms={Math.round(seg.start * 1000)}
                           >
                             <span className="ts">{fmtSecs(seg.start)}</span>
                             {seg.speaker && (
