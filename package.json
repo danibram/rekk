@@ -1,7 +1,7 @@
 {
   "name": "rekk",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "macOS audio recorder with mic + system audio capture, AEC and local Whisper transcription",
   "author": "danibram",

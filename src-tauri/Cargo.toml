@@ -1,6 +1,6 @@
 [package]
 name = "rekk"
-version = "0.2.0"
+version = "0.3.0"
 description = "macOS audio recorder with mic + system audio capture, AEC and local Whisper transcription"
 authors = ["danibram"]
 edition = "2021"

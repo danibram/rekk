@@ -3,6 +3,18 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.3.0](https://github.com/danibram/rekk/compare/v0.2.0...v0.3.0) - 2026-08-19
+
+
+### Documentation
+- List VAD and library search in the README feature list ([91ec64b](https://github.com/danibram/rekk/commit/91ec64b3f3360e96e00ef6a4626b1ad38eb1265d))
+- **plans**: Plans 15-17 and a backlog for the features left out ([18b3103](https://github.com/danibram/rekk/commit/18b3103f6610c551e6a6e682a2db92cde71abf12))
+
+
+### Features
+- **search**: Full-text search across the recordings library ([1dd7281](https://github.com/danibram/rekk/commit/1dd72813f90a80ade6fda9da177bfaf5c2b5cda8))
+- **whisper**: Silero VAD and an initial prompt with a user glossary ([b6b98e4](https://github.com/danibram/rekk/commit/b6b98e41b001ad8e4ffd03f142cf106e67119fff))
+
 ## [0.2.0](https://github.com/danibram/rekk/compare/v0.1.0...v0.2.0) - 2026-08-13
 
 
