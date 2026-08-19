@@ -12,6 +12,8 @@ A tiny macOS audio recorder that captures your microphone **and** the system aud
 - **Acoustic Echo Cancellation** (WebRTC AudioProcessing). Record meetings on speakers without the doubled-voice effect.
 - **Local transcription** via `whisper.cpp` with Metal acceleration. Models stay on disk under `~/Library/Application Support/io.dbr.rekk/models/`. Nothing leaves the machine.
 - **Streaming segments**: transcript lines appear as Whisper decodes them, not at the end.
+- **Silence is skipped** with whisper.cpp's Silero VAD, so the decoder stops inventing text over the quiet stretches of a meeting. A glossary of proper nouns is fed to it as an initial prompt so names come out spelled right.
+- **Search the library** by what was said: transcripts, mark labels, summaries and file names. Clicking a result jumps to that moment in the transcript.
 - **Compact LCD-handheld UI** that pins to a corner of your screen while you work.
 - **Pause / resume**, per-source mute (mic / system), language selector (ES / EN / Auto), re-transcribe in another language at any time, files browser with `reveal in Finder`.
 
