@@ -4,11 +4,11 @@ A tiny macOS audio recorder that captures your microphone **and** the system aud
 
 ![Rekk](./.github/assets/rekk.png)
 
-![Rekk · setup & diagnostics](./.github/assets/rekk-setup.png)
+<img src="./.github/assets/rekk-setup.png" alt="Rekk setup with microphone access and system audio verified" width="472" />
 
 ## What it does
 
-- **Mic + system audio in one WAV**. ScreenCaptureKit taps the system output natively; no virtual audio driver, no BlackHole / Loopback dance.
+- **Mic + system audio in one WAV**. Core Audio captures the system output without a virtual audio driver.
 - **Acoustic Echo Cancellation** (WebRTC AudioProcessing). Record meetings on speakers without the doubled-voice effect.
 - **Local transcription** via `whisper.cpp` with Metal acceleration. Models stay on disk under `~/Library/Application Support/io.dbr.rekk/models/`. Nothing leaves the machine.
 - **Streaming segments**: transcript lines appear as Whisper decodes them, not at the end.
@@ -21,11 +21,11 @@ A tiny macOS audio recorder that captures your microphone **and** the system aud
 
 - macOS 11+ (Apple Silicon recommended; Metal backend kicks in there).
 - About 600 MB free for the default `small` Whisper model (other sizes available from inside the app).
-- Microphone permission and Screen & System Audio Recording permission (the app walks you through them under `setup`).
+- Allow microphone and system audio access. On macOS versions before 14.2, system audio also requires screen recording access.
 
 ## Install
 
-Download `Rekk_<version>_aarch64.dmg` from the [Releases](https://github.com/danibram/rekk/releases) page, open it, drag `Rekk.app` to `/Applications`.
+Download the DMG for your Mac from [Releases](https://github.com/danibram/rekk/releases). Choose `aarch64` for Apple Silicon or `x64` for Intel. Open it and drag `Rekk.app` to `/Applications`.
 
 The binary is **not** notarized — first launch will need a right-click → Open → Open to dismiss Gatekeeper, or `xattr -dr com.apple.quarantine /Applications/Rekk.app`.
 
@@ -63,7 +63,7 @@ npm run tauri dev
 ┌────────────────────────────────────────────────────────────┐
 │                       Rust backend                         │
 │                                                            │
-│  CPAL ─┐   ScreenCaptureKit ─┐                             │
+│  CPAL ─┐   Core Audio tap ───┐                             │
 │        │                     │                             │
 │        ▼                     ▼                             │
 │   mic stream ───► WebRTC AEC ◄── system audio              │
@@ -80,24 +80,19 @@ Key crates: [`cpal`](https://github.com/RustAudio/cpal), [`screencapturekit-rs`]
 
 ## macOS permissions
 
-On first record Rekk prompts for:
+When access is missing, Rekk opens a floating guide once. Reopen it from **Setup → Permission guide** at any time.
 
-- **Microphone** — captures your voice.
-- **Screen & System Audio Recording** — required by ScreenCaptureKit to tap the audio. Rekk never reads pixels; if you only want to grant the *audio* sub-permission, see below.
+1. Allow **Microphone** to record your voice. If you already declined, the guide opens the Microphone panel in System Settings.
+2. On **macOS 14.2 or later**, choose **Allow system audio**. Rekk uses a [Core Audio process tap](https://developer.apple.com/documentation/CoreAudio/capturing-system-audio-with-core-audio-taps) to record sound from other apps. Allow **System Audio Recording Only**. The guide plays a short sound and checks for a signal. If the prompt outlasts the sound, select **Try again**.
+3. On older systems, Rekk uses ScreenCaptureKit and needs **Screen & System Audio Recording**. If Rekk is missing, drag the icon from the guide into the appropriate list or use **+** to select the installed app. Quit and reopen Rekk if macOS asks.
 
-### Why the full Screen Recording permission is required
+On Macs with audio taps, only taking a screenshot requests screen access. Rekk never switches to screen capture when an audio tap fails.
 
-Enabling Rekk **only** under *System Audio Recording Only* does not work today, and the app will fail to capture system audio if you do.
+### Checking access
 
-ScreenCaptureKit reaches system audio through `SCShareableContent`, which enumerates displays and windows — it is the very call that triggers the screen-recording prompt, and it needs the full grant. macOS 14.4's *System Audio Recording Only* sub-permission applies to the [Core Audio Process Tap](https://developer.apple.com/documentation/CoreAudio/capturing-system-audio-with-core-audio-taps) API (`NSAudioCaptureUsageDescription`), which Rekk does not use yet.
+Opening the guide does not start a stream. macOS reports microphone authorization directly. **Audio only** identifies the capture mode. **Signal verified** means the guide received system audio in this session. The guide keeps its sound check in memory and offers a shortcut to System Settings if access needs attention.
 
-So: enable Rekk in the upper **Screen & System Audio Recording** list. Rekk still never reads pixels — it only ever asks ScreenCaptureKit for the audio samples — but macOS has no way to grant that narrower capability for this API.
-
-Migrating to Core Audio process taps would make the audio-only grant sufficient and skip the screen-recording prompt entirely. Until then, the permission is mandatory rather than a convenience.
-
-### Phantom permissions after a rebuild
-
-Every rebuild produces a binary with a new ad-hoc code signature, which macOS treats as a different app. The toggle in System Settings stays on but TCC denies access. Rekk's `setup → reset & restart` button runs `tccutil reset` for the bundle id and relaunches the process so macOS re-prompts cleanly.
+An ad-hoc rebuild can leave an enabled switch associated with an older signature. If reopening the app does not resolve it, **Setup → Recovery → Reset & restart** clears both grants for this copy of Rekk after confirmation. The guide will ask again.
 
 ## Credits
 

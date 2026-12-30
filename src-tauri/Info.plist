@@ -3,8 +3,10 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Rek necesita acceso al microfono para grabar audio junto con la salida del ordenador.</string>
+  <string>Rekk usa el micrófono para grabar tu voz.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Rekk graba el audio de otras aplicaciones para incluirlo junto con tu voz, sin capturar la pantalla.</string>
   <key>NSScreenCaptureUsageDescription</key>
-  <string>Rek necesita el permiso de Grabacion de Pantalla para capturar el audio del sistema mediante ScreenCaptureKit. No se guarda ni se transmite ninguna imagen de la pantalla.</string>
+  <string>Rekk usa este acceso para las capturas que solicites y, en versiones anteriores a macOS 14.2, para grabar el audio de otras aplicaciones.</string>
 </dict>
 </plist>

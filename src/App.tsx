@@ -3,8 +3,9 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { confirm, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { formatTime } from "./format";
+import { GUIDE_PENDING, SCREEN_REQUESTED, shouldShowGuide, type PermissionStatus } from "./permissions";
 import {
   resizeSteps,
   WINDOW_CLOSED,
@@ -193,9 +194,9 @@ type ModelStatus = {
   imported: boolean;
 };
 
-type SetupStatus = {
-  mic_permission: string;
-  screen_permission: string;
+const GUIDE_SEEN = "rekk.permissionGuideSeen";
+
+type SetupStatus = PermissionStatus & {
   models_dir: string;
   models: ModelStatus[];
   capture_sample_rate: number;
@@ -457,6 +458,7 @@ function App() {
   const [aecOn, setAecOn] = useState(true);
   const [isPinned, setIsPinned] = useState(false);
   const [setup, setSetup] = useState<SetupStatus | null>(null);
+  const checkedGuide = useRef(false);
   const [activeModel, setActiveModel] = useState<string>("small");
   const [downloading, setDownloading] = useState<string>("");
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
@@ -722,7 +724,18 @@ function App() {
     void refreshSetup();
     void loadConfig();
     void invoke<AudioGain>("get_audio_gain").then(setAudioGain).catch(() => {});
+    window.addEventListener("focus", refreshSetup);
+    return () => window.removeEventListener("focus", refreshSetup);
   }, []);
+
+  useEffect(() => {
+    if (!setup || checkedGuide.current) return;
+    checkedGuide.current = true;
+    const pending = localStorage.getItem(GUIDE_PENDING) === "1";
+    if (shouldShowGuide(setup, localStorage.getItem(GUIDE_SEEN) === "1", pending)) {
+      void showPermissionGuide();
+    }
+  }, [setup]);
 
   // Debounced: re-checks with Rust (never re-implemented in JS, §3.3) whenever
   // the *draft* provider config changes, so the "leaving this machine" banner
@@ -1592,9 +1605,10 @@ function App() {
     }
   }
 
-  async function openPrivacy(panel: "screen" | "microphone") {
+  async function showPermissionGuide() {
     try {
-      await invoke("open_privacy_settings", { panel });
+      await invoke("show_permission_guide");
+      localStorage.setItem(GUIDE_SEEN, "1");
     } catch (err) {
       setError(String(err));
     }
@@ -1602,27 +1616,16 @@ function App() {
 
   async function resetPermissions() {
     try {
+      const reset = await confirm("Reset microphone and system audio permissions and restart Rekk?", {
+        kind: "warning",
+        okLabel: "Reset and restart",
+      });
+      if (!reset) return;
       await invoke("reset_permissions");
-      pushToast("permissions reset · restarting…", "ok");
-      window.setTimeout(() => {
-        void invoke("restart_app");
-      }, 900);
-    } catch (err) {
-      setError(String(err));
-    }
-  }
-
-  async function testPermission(kind: "mic" | "screen") {
-    try {
-      const cmd = kind === "mic" ? "request_mic_permission" : "request_screen_permission";
-      const result = await invoke<string>(cmd);
-      const label = kind === "mic" ? "microphone" : "system audio";
-      // The probe may append a note ("· no audio playing"), so match the leading
-      // state rather than the whole string. "audio only" is a pass: it means
-      // capture worked without the full screen grant.
-      const ok = /^(authorized|audio only)/.test(result);
-      pushToast(`${label} · ${result}`, ok ? "ok" : "error");
-      void refreshSetup();
+      localStorage.removeItem(GUIDE_SEEN);
+      localStorage.removeItem(GUIDE_PENDING);
+      localStorage.removeItem(SCREEN_REQUESTED);
+      await invoke("restart_app");
     } catch (err) {
       setError(String(err));
     }
@@ -1676,6 +1679,9 @@ function App() {
     setIdleWarning(null);
     try {
       const started = await invoke<RecordingStarted>("start_recording");
+      if (started.system_audio.startsWith("System audio unavailable")) {
+        pushToast("Recording microphone only. Open the permission guide in Setup.", "warn");
+      }
       setRecording(started);
       setLastFile(started.path);
       setElapsedMs(0);
@@ -2341,7 +2347,7 @@ function App() {
                 {drawer === "transcript" && (
                   <span>{activeFile ? "TRANSCRIPT" : "LIVE"}</span>
                 )}
-                {drawer === "setup" && <span>SETUP · DIAGNOSTICS</span>}
+                {drawer === "setup" && <span>SETUP</span>}
               </div>
               <div className="head-actions">
                 {drawer === "files" && (
@@ -2568,69 +2574,45 @@ function App() {
 
             {drawer === "setup" && (
               <div className="setup-view">
-                <div className="setup-section">
-                  <span className="setup-section-title">PERMISSIONS</span>
+                <div className="setup-section setup-permissions">
+                  <div className="setup-section-title">
+                    PERMISSIONS
+                    <button type="button" className="setup-btn" onClick={showPermissionGuide}>
+                      permission guide
+                    </button>
+                  </div>
                   <div className="setup-row">
                     <span className="setup-key">microphone</span>
                     <span className={`setup-val ${permClass(setup?.mic_permission)}`}>
-                      {setup?.mic_permission ?? "—"}
-                    </span>
-                    <span className="setup-row-actions-inline">
-                      <button
-                        type="button"
-                        className="setup-btn"
-                        onClick={() => testPermission("mic")}
-                        title="trigger the macOS microphone prompt"
-                      >
-                        ▶ test
-                      </button>
-                      <button
-                        type="button"
-                        className="setup-btn"
-                        onClick={() => openPrivacy("microphone")}
-                        title="open Microphone settings"
-                      >
-                        open ↗
-                      </button>
+                      {setup?.mic_permission.replace("_", " ") ?? "…"}
                     </span>
                   </div>
                   <div className="setup-row">
-                    <span className="setup-key">screen + system audio</span>
-                    <span className={`setup-val ${permClass(setup?.screen_permission)}`}>
-                      {setup?.screen_permission ?? "—"}
-                    </span>
-                    <span className="setup-row-actions-inline">
+                    <span className="setup-key">{setup?.audio_only ? "system audio" : "screen + system audio"}</span>
+                    {setup?.audio_only ? (
+                      <span className={`setup-val ${setup.audio_verified ? "ok" : ""}`}>
+                        {setup.audio_verified ? "signal verified" : "audio only"}
+                      </span>
+                    ) : (
+                      <span className={`setup-val ${permClass(setup?.screen_permission)}`}>
+                        {setup?.screen_permission.replace("_", " ") ?? "…"}
+                      </span>
+                    )}
+                  </div>
+                  <details className="permission-recovery">
+                    <summary>Recovery</summary>
+                    <div className="setup-row setup-row-actions">
                       <button
                         type="button"
-                        className="setup-btn"
-                        onClick={() => testPermission("screen")}
-                        title="trigger the macOS screen recording prompt"
+                        className="setup-btn danger"
+                        onClick={resetPermissions}
+                        disabled={recState !== "idle"}
                       >
-                        ▶ test
+                        ↻ reset & restart
                       </button>
-                      <button
-                        type="button"
-                        className="setup-btn"
-                        onClick={() => openPrivacy("screen")}
-                        title="open Screen Recording settings"
-                      >
-                        open ↗
-                      </button>
-                    </span>
-                  </div>
-                  <div className="setup-row setup-row-actions">
-                    <button
-                      type="button"
-                      className="setup-btn danger"
-                      onClick={resetPermissions}
-                      title="run tccutil reset for com.dbr.rek and restart"
-                    >
-                      ↻ reset & restart
-                    </button>
-                    <span className="setup-hint">
-                      app must restart so macOS state isn't cached as stale
-                    </span>
-                  </div>
+                      <span className="setup-hint">{recState === "idle" ? "Clears access for both audio inputs." : "Stop recording to reset access."}</span>
+                    </div>
+                  </details>
                 </div>
 
                 <div className="setup-section">

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -16,10 +16,6 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     FromSample, Sample, SampleFormat, SizedSample, Stream,
 };
-#[cfg(target_os = "macos")]
-use objc2::runtime::Bool;
-#[cfg(target_os = "macos")]
-use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use once_cell::sync::{Lazy, OnceCell};
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -29,10 +25,18 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+#[cfg(target_os = "macos")]
+mod audio_probe;
+#[cfg(target_os = "macos")]
+mod audio_tap;
 mod config;
 mod dsp;
 mod encode;
 mod paths;
+#[cfg(target_os = "macos")]
+mod permissions;
+#[cfg(target_os = "macos")]
+use permissions::{ensure_microphone_permission, prompt_screen_permission};
 mod search;
 mod screenshot;
 mod summarize;
@@ -61,7 +65,7 @@ const TARGET_SAMPLE_RATE: u32 = 48_000;
 
 /// Rate the recording is *stored* at. 24 kHz keeps 12 kHz of bandwidth, far more
 /// than speech needs, and halves the file. Conversion happens only at the point
-/// of writing, so CPAL, the AEC and ScreenCaptureKit never see this number.
+/// of writing, so CPAL, the AEC and system capture never see this number.
 pub(crate) const STORAGE_SAMPLE_RATE: u32 = 24_000;
 
 /// Two channels, and never for stereo imaging: L is the mic, R is the system
@@ -124,7 +128,7 @@ pub(crate) struct Mark {
 /// RMS below which a block counts as silence.
 ///
 /// Measured on the **raw** signal — mic before the echo canceller and the
-/// adaptive gain controller, system audio exactly as ScreenCaptureKit hands it
+/// adaptive gain controller, system audio exactly as the capture backend hands it
 /// over. The AGC in `capture_config` lifts a weak input by up to 50 dB, so on
 /// the processed signal a genuinely silent room sits near the top of the meter
 /// and a detector watching it would never see silence at all (plan 11 §3.1).
@@ -640,6 +644,10 @@ async fn capture_screenshot(
             .ok_or_else(|| "Not recording".to_string())?;
         (recorder.path.clone(), recorder.started_at)
     };
+    #[cfg(target_os = "macos")]
+    if !prompt_screen_permission() {
+        return Err("Allow Screen Recording for screenshots in System Settings. Audio recording continues.".into());
+    }
     let paths = RecordingPaths::for_audio(&audio_path);
 
     // The clock is read inside `capture`, before it launches anything, and it is
@@ -1153,7 +1161,7 @@ fn capture_config(echo_cancel: bool) -> webrtc_audio_processing::Config {
 
 /// Chooses a mic stream config the device will actually accept.
 ///
-/// The sample rate is not negotiable — the AEC and ScreenCaptureKit both run at
+/// The sample rate is not negotiable — the AEC and system audio pipeline both run at
 /// `TARGET_SAMPLE_RATE`, and the echo canceller needs its capture and render
 /// sides sample-aligned. The channel count is: plenty of devices refuse a mono
 /// stream, and `write_stereo_samples` already averages however many channels it
@@ -1269,11 +1277,13 @@ fn start_recording(app: AppHandle) -> Result<RecordingStarted, String> {
     // System audio degrades to silence on the right channel instead of aborting.
     ensure_microphone_permission()?;
     #[cfg(target_os = "macos")]
-    prompt_screen_capture_permission();
+    if !audio_tap::supported() {
+        prompt_screen_permission();
+    }
 
     let mut recorder = RECORDER
-        .lock()
-        .map_err(|_| "Recorder state is locked".to_string())?;
+        .try_lock()
+        .map_err(|_| "Recorder busy. Wait for the audio check to finish.".to_string())?;
 
     if recorder.is_some() {
         return Err("Recording is already running".to_string());
@@ -1388,12 +1398,10 @@ fn start_recording(app: AppHandle) -> Result<RecordingStarted, String> {
         aec_processor.clone(),
     ) {
         Ok(capture) => {
-            note_system_audio_result(true);
-            system_audio_status = "ScreenCaptureKit @ 48 kHz".to_string();
+            system_audio_status = format!("{} @ 48 kHz", capture.backend());
             Some(capture)
         }
         Err(err) => {
-            note_system_audio_result(false);
             system_audio_status = format!("System audio unavailable: {err}");
             None
         }
@@ -1767,126 +1775,10 @@ async fn import_model(source_path: String) -> Result<whisper::ModelStatus, Strin
 }
 
 #[cfg(target_os = "macos")]
-fn run_tccutil_reset() {
-    // Resets TCC entries for our bundle id so that stale "phantom" toggles
-    // (from previous rebuilds with different code signatures) don't block us.
-    // tccutil reset does NOT require privileges when resetting your own bundle id.
-    let services = ["ScreenCapture", "Microphone"];
-    for svc in services {
-        let _ = Command::new("tccutil")
-            .args(["reset", svc, APP_BUNDLE_ID])
-            .output();
-    }
-}
-
-const APP_BUNDLE_ID: &str = "io.dbr.rekk";
-
-#[cfg(target_os = "macos")]
-#[tauri::command]
-fn reset_permissions() -> Result<(), String> {
-    run_tccutil_reset();
-    Ok(())
-}
-
-#[tauri::command]
-fn restart_app(app: AppHandle) {
-    // macOS caches TCC permission state for the lifetime of the process, so
-    // after tccutil reset the running app still reports the old state.
-    // Restart is the only way to read a fresh state from the kernel.
-    app.restart();
-}
-
-#[cfg(target_os = "macos")]
-#[tauri::command]
-fn request_mic_permission() -> Result<String, String> {
-    // Triggers the AVCaptureDevice permission flow. If macOS has already
-    // recorded a decision (Authorized / Denied) this just returns it; only on
-    // NotDetermined does the OS show the system prompt.
-    let outcome = match ensure_microphone_permission() {
-        Ok(()) => "authorized".to_string(),
-        Err(err) => format!("denied: {err}"),
-    };
-    Ok(outcome)
-}
-
-#[cfg(target_os = "macos")]
-#[tauri::command]
-async fn request_screen_permission(app: AppHandle) -> Result<String, String> {
-    // CGRequestScreenCaptureAccess shows the system prompt only the first time.
-    // If the user previously denied, returns false silently; in that case the
-    // user must toggle the entry under System Settings (use open_privacy_settings).
-    prompt_screen_capture_permission();
-
-    // Opening a real stream is the only way to learn whether the audio-only
-    // sub-permission is in effect — no API reports it. Runs off the command
-    // thread because it blocks: ScreenCaptureKit's content query is synchronous
-    // and the probe has to stay open long enough to be meaningful.
-    tauri::async_runtime::spawn_blocking(move || {
-        use webrtc_audio_processing::Processor;
-        let aec: SharedAecProcessor = Arc::new(
-            Processor::new(TARGET_SAMPLE_RATE)
-                .map_err(|err| format!("Could not initialize AEC processor: {err}"))?,
-        );
-        let sink: SharedSystemAudio = Arc::new(Mutex::new(SystemAudioState::default()));
-        let capture = match SystemAudioCapture::start(
-            TARGET_SAMPLE_RATE,
-            sink.clone(),
-            app,
-            Instant::now(),
-            aec,
-        ) {
-            Ok(capture) => capture,
-            Err(err) => {
-                note_system_audio_result(false);
-                return Err(format!("System audio capture failed: {err}"));
-            }
-        };
-
-        // `start_capture` returns before the stream is actually running, and
-        // stopping one that has not started yet raises an Objective-C exception
-        // — which aborts the process rather than surfacing as an Err. Give it
-        // the same lifecycle a real recording has.
-        std::thread::sleep(Duration::from_millis(600));
-        let got_samples = sink.lock().map(|s| !s.samples.is_empty()).unwrap_or(false);
-        let _ = capture.stop();
-
-        // Starting the stream is what proves access; silence just means nothing
-        // was playing, so it must not read as a failure.
-        note_system_audio_result(true);
-        let status = screen_permission_string();
-        Ok(if got_samples {
-            status
-        } else {
-            format!("{status} · no audio playing")
-        })
-    })
-    .await
-    .map_err(|err| format!("Probe task panicked: {err}"))?
-}
-
-#[cfg(target_os = "macos")]
-#[tauri::command]
-fn open_privacy_settings(panel: String) -> Result<(), String> {
-    let url = match panel.as_str() {
-        "screen" => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-        "microphone" => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-        }
-        other => return Err(format!("Unknown privacy panel: {other}")),
-    };
-    Command::new("open")
-        .arg(url)
-        .spawn()
-        .map_err(|err| format!("Could not open System Settings: {err}"))?;
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
 #[tauri::command]
 fn setup_status() -> Result<SetupStatus, String> {
     Ok(SetupStatus {
-        mic_permission: mic_permission_string(),
-        screen_permission: screen_permission_string(),
+        permissions: permissions::permission_status(),
         models_dir: whisper::models_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default(),
@@ -1901,8 +1793,8 @@ fn setup_status() -> Result<SetupStatus, String> {
 #[cfg(target_os = "macos")]
 #[derive(Serialize)]
 struct SetupStatus {
-    mic_permission: String,
-    screen_permission: String,
+    #[serde(flatten)]
+    permissions: permissions::PermissionStatus,
     models_dir: String,
     models: Vec<whisper::ModelStatus>,
     /// What is captured, and what a recording is actually written as. The UI
@@ -1912,60 +1804,6 @@ struct SetupStatus {
     storage_sample_rate: u32,
     storage_channels: u16,
     storage_bits_per_sample: u16,
-}
-
-#[cfg(target_os = "macos")]
-fn mic_permission_string() -> String {
-    let media_type = match unsafe { AVMediaTypeAudio } {
-        Some(t) => t,
-        None => return "unknown".to_string(),
-    };
-    match unsafe { AVCaptureDevice::authorizationStatusForMediaType(media_type) } {
-        AVAuthorizationStatus::Authorized => "authorized".to_string(),
-        AVAuthorizationStatus::Denied => "denied".to_string(),
-        AVAuthorizationStatus::Restricted => "restricted".to_string(),
-        AVAuthorizationStatus::NotDetermined => "not_determined".to_string(),
-        _ => "unknown".to_string(),
-    }
-}
-
-#[cfg(target_os = "macos")]
-/// Ground truth about system-audio capture, learned by actually starting a
-/// stream. 0 = never attempted, 1 = worked, 2 = failed.
-#[cfg(target_os = "macos")]
-static SYSTEM_AUDIO_OBSERVED: AtomicU8 = AtomicU8::new(0);
-
-#[cfg(target_os = "macos")]
-pub(crate) fn note_system_audio_result(ok: bool) {
-    SYSTEM_AUDIO_OBSERVED.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
-}
-
-/// Reports whether system audio can actually be captured.
-///
-/// Full Screen Recording is **mandatory**, not merely the easy path: the first
-/// thing `SystemAudioCapture::start` does is call `SCShareableContent`, which
-/// enumerates displays and windows and is exactly the call that triggers the
-/// screen-recording prompt. macOS 14.4's "System Audio Recording Only"
-/// sub-permission does not cover it — that grant is for the Core Audio process
-/// tap API, which this app does not use yet.
-///
-/// A real capture attempt still overrides the preflight when it disagrees: the
-/// preflight can report authorized while the stream fails for other reasons.
-#[cfg(target_os = "macos")]
-fn screen_permission_string() -> String {
-    extern "C" {
-        fn CGPreflightScreenCaptureAccess() -> bool;
-    }
-    match SYSTEM_AUDIO_OBSERVED.load(Ordering::Relaxed) {
-        1 => "authorized".to_string(),
-        2 => "denied".to_string(),
-        _ => if unsafe { CGPreflightScreenCaptureAccess() } {
-            "authorized"
-        } else {
-            "denied"
-        }
-        .to_string(),
-    }
 }
 
 fn build_mic_stream<T>(
@@ -2302,7 +2140,7 @@ where
         // Muted sources report as silent on purpose: a gated channel is written
         // as silence, so what the user would find in the file really is nothing.
         // `latest_system_rms` is deliberately not folded in here — it is the last
-        // value ScreenCaptureKit left behind and would stay high forever if the
+        // value the system audio stream left behind and would stay high forever if the
         // system stream ever stopped delivering, which for a *detector* means
         // never firing again.
         let (_, raw_mic_rms) = levels_f32(&raw_mic);
@@ -2319,7 +2157,7 @@ where
 
     #[cfg(not(target_os = "macos"))]
     {
-        // Best-effort path (no AEC, no ScreenCaptureKit), but it must still
+        // Best-effort path (no AEC, no system audio), but it must still
         // decimate: otherwise it would write at 48 kHz into a header that
         // declares 24 kHz and every recording would play back at double speed.
         let raw_system: Vec<f32> = {
@@ -3361,72 +3199,9 @@ mod screenshot_mark_tests {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn ensure_microphone_permission() -> Result<(), String> {
-    use std::sync::mpsc;
-
-    let media_type = unsafe { AVMediaTypeAudio.ok_or("AVMediaTypeAudio is unavailable")? };
-    let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(media_type) };
-
-    match status {
-        AVAuthorizationStatus::Authorized => Ok(()),
-        AVAuthorizationStatus::Denied => Err(
-            "Microphone permission is denied for Rek. Enable it in macOS Settings > Privacy & Security > Microphone, then restart the app."
-                .to_string(),
-        ),
-        AVAuthorizationStatus::Restricted => {
-            Err("Microphone permission is restricted by macOS.".to_string())
-        }
-        AVAuthorizationStatus::NotDetermined => {
-            let (tx, rx) = mpsc::channel();
-            let block = block2::RcBlock::<dyn Fn(Bool)>::new(move |granted: Bool| {
-                let _ = tx.send(granted.as_bool());
-            });
-
-            unsafe {
-                AVCaptureDevice::requestAccessForMediaType_completionHandler(media_type, &block);
-            }
-
-            let granted = rx
-                .recv_timeout(Duration::from_secs(60))
-                .map_err(|_| "Timed out waiting for microphone permission.".to_string())?;
-
-            if granted {
-                Ok(())
-            } else {
-                Err("Microphone permission was not granted.".to_string())
-            }
-        }
-        other => Err(format!("Unknown microphone permission state: {other:?}")),
-    }
-}
-
 #[cfg(not(target_os = "macos"))]
 fn ensure_microphone_permission() -> Result<(), String> {
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-/// Nudges macOS to show the Screen Recording prompt, once, and reports nothing.
-///
-/// This deliberately cannot fail the caller. `CGPreflightScreenCaptureAccess`
-/// only knows about the *full* Screen Recording grant; macOS 14.4 added a
-/// separate "System Audio Recording Only" sub-permission that no public API
-/// exposes, and which is the configuration this app's own README recommends.
-/// Treating a false preflight as "denied" would block recording for exactly the
-/// users who followed that advice. The authoritative test is whether the
-/// `SCStream` starts, which `SystemAudioCapture::start` already reports.
-fn prompt_screen_capture_permission() {
-    extern "C" {
-        fn CGPreflightScreenCaptureAccess() -> bool;
-        fn CGRequestScreenCaptureAccess() -> bool;
-    }
-
-    if unsafe { CGPreflightScreenCaptureAccess() } {
-        return;
-    }
-    // Shows the system prompt the first time only; a no-op afterwards.
-    let _ = unsafe { CGRequestScreenCaptureAccess() };
 }
 
 // --- Tray / hotkey action dispatch ------------------------------------------
@@ -3437,7 +3212,9 @@ fn prompt_screen_capture_permission() {
 // that neither of these two entry points re-implements recording logic.
 
 fn action_toggle_record(app: &AppHandle) {
-    let is_recording = RECORDER.lock().map(|r| r.is_some()).unwrap_or(false);
+    let Ok(is_recording) = RECORDER.try_lock().map(|r| r.is_some()) else {
+        return;
+    };
     if is_recording {
         let _ = stop_recording(app.clone());
     } else {
@@ -3587,11 +3364,16 @@ pub fn run() {
             delete_model,
             import_model,
             setup_status,
-            reset_permissions,
-            open_privacy_settings,
-            request_mic_permission,
-            request_screen_permission,
-            restart_app,
+            permissions::permission_status,
+            permissions::show_permission_guide,
+            permissions::request_mic_permission,
+            permissions::prompt_screen_permission,
+            permissions::open_privacy_settings,
+            permissions::set_drag_icon,
+            permissions::reveal_app,
+            permissions::reset_permissions,
+            permissions::restart_app,
+            audio_probe::verify_system_audio,
             get_audio_gain,
             current_auto_gain_db,
             set_audio_gain,
@@ -3619,6 +3401,9 @@ pub fn run() {
         // the tray's "Quit Rekk" item, which calls `app.exit(0)` directly —
         // see that handler for why it does not rely on a predefined Quit item.
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();

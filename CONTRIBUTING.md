@@ -37,18 +37,17 @@ The first build compiles `whisper.cpp` and `webrtc-audio-processing` from source
 
 ### Required Xcode toolchain
 
-- Xcode 15 or newer (for the Swift toolchain that `screencapturekit-rs` needs).
-- macOS SDK 13.0+ (Xcode bundles a recent one).
+- Use Xcode 26 with the macOS 26 SDK to match the release workflow.
 
 The `MACOSX_DEPLOYMENT_TARGET` is pinned to 11.0 in `src-tauri/.cargo/config.toml` because `whisper.cpp` uses `std::filesystem` which requires 10.15+. Don't lower this without checking that whisper.cpp still builds.
 
 ## Running tests
 
-There are no automated tests yet. Manually verify:
+Run `npm test` with Node 24 or newer and `cargo test --locked` from `src-tauri`. Then check the native app on a Mac.
 
-1. Granted Microphone + Screen Recording permission in System Settings.
-2. Record a clip (record, pause, resume, stop).
-3. The WAV lands in `~/Music/Rekk/` (or `~/Documents/Rekk/` as fallback).
+1. Open **Setup → Permission guide**. On macOS 14.2 or newer, verify microphone and system audio with screen recording disabled. On older versions, grant screen recording access for system audio.
+2. Record a clip with speech and system sound. Pause, resume and stop.
+3. Play the saved recording and check that both sources are audible.
 4. After stop, the transcript drawer auto-opens and Whisper segments stream in.
 5. Mute toggles `M` / `S` in the LCD remove that source from the mix.
 6. `AEC` toggle pill removes the speaker→mic echo when recording with speakers.

@@ -3204,6 +3204,7 @@ name = "rekk"
 version = "0.3.0"
 dependencies = [
  "block2",
+ "cc",
  "chrono",
  "claxon",
  "cpal",
