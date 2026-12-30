@@ -3,6 +3,14 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.4.0](https://github.com/danibram/rekk/compare/v0.3.0...v0.4.0) - 2026-12-30
+
+### Features
+- Record system audio without screen access on macOS 14.2 and later using Core Audio taps ([0a5464e](https://github.com/danibram/rekk/commit/0a5464e4721b28d59f95b080fc43b99e0e3fdf63)).
+- Set up microphone and system audio in a floating permission guide that verifies sound in memory and resumes after a restart.
+- Simplify Setup with one entry point for permissions and a separate recovery section.
+
 ## [0.3.0](https://github.com/danibram/rekk/compare/v0.2.0...v0.3.0) - 2026-08-19
 
 
